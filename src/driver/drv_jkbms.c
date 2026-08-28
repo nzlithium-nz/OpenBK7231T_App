@@ -25,6 +25,7 @@
 #include "../cmnds/cmd_public.h"
 #include "../httpserver/new_http.h"
 #include "../logging/logging.h"
+#include "../hal/hal_wifi.h"
 #include "drv_uart.h"
 #include "drv_jkbms.h"
 
@@ -237,39 +238,63 @@ static commandResult_t CMD_JKwifi(const void* context, const char* cmd, const ch
     return CMD_RES_BAD_ARGUMENT;
 }
 
-// Clean JSON for the NZ Lithium app. Served at /jk on port 80, so it works
-// identically whether the dongle is on the home LAN or is its own AP.
-// auth_required = 0: reading battery state is safe; control writes are gated
-// elsewhere (access code), not here.
-static int JK_HttpJson(http_request_t* request){
+// ---- NZ Lithium app gateway API ----------------------------------------
+// The app already ships a GatewayService (lib/services/gateway_service.dart)
+// that polls a gateway over HTTP and renders the result in its normal battery
+// screens. We serve the exact contract it expects, so the dongle drops into
+// the app with no app changes: add it by IP (or let mDNS find nzlithium.local)
+// and the battery appears like any BLE one. auth_required=0 - reading is safe.
+
+// the "gateway" object: ip/hostname/firmware/uptime/connected/total
+static void JK_AppendGateway(http_request_t* request){
+    char mac[32]; HAL_GetMACStr(mac);
+    hprintf255(request, "\"gateway\":{\"ip\":\"%s\",\"hostname\":\"%s\",",
+               HAL_GetMyIPString(), CFG_GetShortDeviceName());
+    hprintf255(request, "\"firmware\":\"jkbms\",\"uptime\":%i,\"connected\":%i,\"total\":1,\"mac\":\"%s\"}",
+               g_secondsElapsed, g_valid ? 1 : 0, mac);
+}
+
+// GET /api/status - liveness probe the app uses to validate a gateway IP
+static int JK_HttpStatus(http_request_t* request){
     http_setup(request, httpMimeTypeJson);
-    hprintf255(request, "{\"valid\":%s,\"link\":\"%s\"", g_valid ? "true" : "false", g_lastErr);
-    hprintf255(request, ",\"polls\":%u,\"ok\":%u,\"bad\":%u",
-               (unsigned int)g_polls, (unsigned int)g_ok, (unsigned int)g_bad);
+    poststr(request, "{");
+    JK_AppendGateway(request);
+    poststr(request, "}");
+    return 0;
+}
+
+// GET /api/data - {gateway:{...}, batteries:[{...}]}, parsed by _parseBmsData
+static int JK_HttpData(http_request_t* request){
+    char mac[32]; HAL_GetMACStr(mac);
+    http_setup(request, httpMimeTypeJson);
+    poststr(request, "{");
+    JK_AppendGateway(request);
+    poststr(request, ",\"batteries\":[");
+    // one battery: the JK on our wired Modbus port. Keyed by the dongle MAC.
+    hprintf255(request, "{\"mac\":\"%s\",\"name\":\"%s\",\"online\":%s",
+               mac, CFG_GetShortDeviceName(), (g_valid && !strcmp(g_lastErr, "ok")) ? "true" : "false");
     if (g_valid){
-        hprintf255(request, ",\"packV\":%.3f,\"packA\":%.3f,\"powerW\":%.1f",
-                   g_packV, g_packA, g_powerW);
-        hprintf255(request, ",\"soc\":%i,\"soh\":%i,\"remainAh\":%.2f,\"designAh\":%.2f,\"cycles\":%u",
-                   g_soc, g_soh, g_remainAh, g_designAh, (unsigned int)g_cycles);
-        hprintf255(request, ",\"cells\":%i,\"avgV\":%.3f,\"deltaV\":%.3f",
-                   g_cells, g_avgV, g_deltaV);
-        hprintf255(request, ",\"tMos\":%.1f,\"tBat1\":%.1f,\"tBat2\":%.1f",
-                   g_tMos, g_tB1, g_tB2);
-        hprintf255(request, ",\"chgMos\":%s,\"dsgMos\":%s,\"alarms\":%u",
-                   g_chgMos ? "true" : "false", g_dsgMos ? "true" : "false", (unsigned int)g_alarms);
-        // per-cell mV array (only the present cells)
-        poststr(request, ",\"cellMv\":[");
+        hprintf255(request, ",\"voltage\":%.3f,\"current\":%.3f,\"soc\":%i,\"soh\":%i",
+                   g_packV, g_packA, g_soc, g_soh);
+        hprintf255(request, ",\"remainAh\":%.2f,\"fullAh\":%.2f,\"cycles\":%u",
+                   g_remainAh, g_designAh, (unsigned int)g_cycles);
+        hprintf255(request, ",\"temperature\":%.1f,\"temp2\":%.1f,\"mosTemp\":%.1f",
+                   g_tB1, g_tB2, g_tMos);
+        hprintf255(request, ",\"errorBits\":%u,\"chargeEnabled\":%s,\"dischargeEnabled\":%s",
+                   (unsigned int)g_alarms, g_chgMos ? "true" : "false", g_dsgMos ? "true" : "false");
+        // cellVoltages: the app wants VOLTS (doubles), not millivolts
+        poststr(request, ",\"cellVoltages\":[");
         {
             int c, first = 1;
             for (c = 0; c < MAX_CELLS; c++){
                 if (!g_cellMv[c]) continue;
-                hprintf255(request, "%s%i", first ? "" : ",", g_cellMv[c]);
+                hprintf255(request, "%s%.3f", first ? "" : ",", g_cellMv[c] / 1000.0f);
                 first = 0;
             }
         }
         poststr(request, "]");
     }
-    poststr(request, "}");
+    poststr(request, "}]}");
     return 0;
 }
 
@@ -280,7 +305,8 @@ void JK_UART_Init(void){
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
     CMD_RegisterCommand("JKwifi", CMD_JKwifi, NULL);         // ap / lan mode switch
-    HTTP_RegisterCallback("/jk", HTTP_GET, JK_HttpJson, 0);   // clean JSON for the app
+    HTTP_RegisterCallback("/api/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
+    HTTP_RegisterCallback("/api/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
