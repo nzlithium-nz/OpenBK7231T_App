@@ -1,0 +1,34 @@
+name: NZL JK BMS gateway (BK7238)
+
+on:
+  push:
+    branches: [ jkbms ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build OpenBK7238 + JKBMS driver
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Source checkout
+        uses: actions/checkout@v5
+
+      - name: Build
+        run: make APP_VERSION=jkbms APP_NAME=OpenBK7238 OpenBK7238
+
+      - name: Show outputs
+        run: ls -la output/jkbms/
+
+      - name: Publish as a release (public, no auth needed to download)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete jkbms-latest --yes --cleanup-tag || true
+          gh release create jkbms-latest \
+            --target "$GITHUB_SHA" \
+            --title "JK BMS gateway (BK7238) - build $GITHUB_SHA" \
+            --notes "OpenBeken for the BK7238 DALY dongle with the JKBMS driver. Flash OpenBK7238_QIO_jkbms.bin at 0x0 over UART, or OTA the .rbl. Then: startDriver JKBMS" \
+            output/jkbms/*

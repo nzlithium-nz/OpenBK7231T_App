@@ -1,11 +1,11 @@
 name: Build App
 on:
   push:
-    branches:
-      - '**'
+    branches-ignore:
+      - 'jkbms'
   pull_request:
-    branches: 
-      - '**'
+    branches-ignore:
+      - 'jkbms'
 
 env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
