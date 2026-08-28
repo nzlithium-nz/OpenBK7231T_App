@@ -208,12 +208,49 @@ static commandResult_t CMD_JKsend(const void* context, const char* cmd, const ch
     return CMD_RES_OK;
 }
 
+// Clean JSON for the NZ Lithium app. Served at /jk on port 80, so it works
+// identically whether the dongle is on the home LAN or is its own AP.
+// auth_required = 0: reading battery state is safe; control writes are gated
+// elsewhere (access code), not here.
+static int JK_HttpJson(http_request_t* request){
+    http_setup(request, httpMimeTypeJson);
+    hprintf255(request, "{\"valid\":%s,\"link\":\"%s\"", g_valid ? "true" : "false", g_lastErr);
+    hprintf255(request, ",\"polls\":%u,\"ok\":%u,\"bad\":%u",
+               (unsigned int)g_polls, (unsigned int)g_ok, (unsigned int)g_bad);
+    if (g_valid){
+        hprintf255(request, ",\"packV\":%.3f,\"packA\":%.3f,\"powerW\":%.1f",
+                   g_packV, g_packA, g_powerW);
+        hprintf255(request, ",\"soc\":%i,\"soh\":%i,\"remainAh\":%.2f,\"designAh\":%.2f,\"cycles\":%u",
+                   g_soc, g_soh, g_remainAh, g_designAh, (unsigned int)g_cycles);
+        hprintf255(request, ",\"cells\":%i,\"avgV\":%.3f,\"deltaV\":%.3f",
+                   g_cells, g_avgV, g_deltaV);
+        hprintf255(request, ",\"tMos\":%.1f,\"tBat1\":%.1f,\"tBat2\":%.1f",
+                   g_tMos, g_tB1, g_tB2);
+        hprintf255(request, ",\"chgMos\":%s,\"dsgMos\":%s,\"alarms\":%u",
+                   g_chgMos ? "true" : "false", g_dsgMos ? "true" : "false", (unsigned int)g_alarms);
+        // per-cell mV array (only the present cells)
+        poststr(request, ",\"cellMv\":[");
+        {
+            int c, first = 1;
+            for (c = 0; c < MAX_CELLS; c++){
+                if (!g_cellMv[c]) continue;
+                hprintf255(request, "%s%i", first ? "" : ",", g_cellMv[c]);
+                first = 0;
+            }
+        }
+        poststr(request, "]");
+    }
+    poststr(request, "}");
+    return 0;
+}
+
 void JK_UART_Init(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
     CMD_RegisterCommand("JKaddr", CMD_JKaddr, NULL);
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
+    HTTP_RegisterCallback("/jk", HTTP_GET, JK_HttpJson, 0);   // clean JSON for the app
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
