@@ -305,8 +305,11 @@ void JK_UART_Init(void){
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
     CMD_RegisterCommand("JKwifi", CMD_JKwifi, NULL);         // ap / lan mode switch
-    HTTP_RegisterCallback("/api/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
-    HTTP_RegisterCallback("/api/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
+    // NOTE: /api/ is reserved by OpenBeken's REST interface (registered at boot,
+    // prefix-matched first), so our endpoints live under /nzl/ instead. The app
+    // (gateway_service.dart) is pointed at these same paths.
+    HTTP_RegisterCallback("/nzl/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
+    HTTP_RegisterCallback("/nzl/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
