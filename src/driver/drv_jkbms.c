@@ -298,6 +298,60 @@ static int JK_HttpData(http_request_t* request){
     return 0;
 }
 
+// ---- NZ Lithium WiFi setup, served by the dongle (replaces OpenBeken's page) --
+// A fresh dongle has no network and boots as its own open AP (JKwifi ap). Join
+// that AP, open http://192.168.4.1/wifi, and this branded page takes the home
+// network's name + password and reboots the dongle onto it. The app can drive
+// the same /wifi/save endpoint instead of the page.
+static int JK_HttpWifiPage(http_request_t* request){
+    http_setup(request, httpMimeTypeHTML);
+    poststr(request, "<!DOCTYPE html><html><head><meta charset='utf-8'>");
+    poststr(request, "<meta name='viewport' content='width=device-width,initial-scale=1'>");
+    poststr(request, "<title>NZ Lithium - WiFi Setup</title><style>");
+    poststr(request, "body{background:#000;color:#fff;font-family:system-ui,Arial,sans-serif;margin:0;padding:26px;text-align:center}");
+    poststr(request, ".logo{color:#39FF14;font-weight:800;font-size:23px;letter-spacing:2px}");
+    poststr(request, ".sub{color:#888;font-size:13px;margin:4px 0 26px}");
+    poststr(request, "form{max-width:340px;margin:0 auto;text-align:left}");
+    poststr(request, "label{display:block;color:#aaa;font-size:12px;margin:14px 0 5px}");
+    poststr(request, "input{width:100%;box-sizing:border-box;background:#1a1a1a;border:1px solid #333;color:#fff;padding:12px;border-radius:8px;font-size:15px}");
+    poststr(request, "button{width:100%;margin-top:24px;background:#39FF14;color:#000;border:0;padding:14px;border-radius:8px;font-size:16px;font-weight:700}");
+    poststr(request, ".hint{color:#666;font-size:11px;margin-top:18px}</style></head><body>");
+    poststr(request, "<div class='logo'>NZ LITHIUM</div><div class='sub'>Battery Monitor &middot; WiFi Setup</div>");
+    poststr(request, "<form action='/wifi/save'>");
+    poststr(request, "<label>WiFi network name (SSID)</label>");
+    hprintf255(request, "<input name='ssid' value='%s' autocapitalize='off' autocorrect='off' autocomplete='off'>", CFG_GetWiFiSSID());
+    poststr(request, "<label>WiFi password</label>");
+    poststr(request, "<input name='pass' type='password' autocomplete='off'>");
+    poststr(request, "<button type='submit'>Save &amp; Connect</button></form>");
+    poststr(request, "<div class='hint'>The monitor restarts and joins your network. This setup network then disappears.</div>");
+    poststr(request, "</body></html>");
+    return 0;
+}
+
+static int JK_HttpWifiSave(http_request_t* request){
+    char ssid[68], pass[68];
+    int haveSsid = http_getArg(request->url, "ssid", ssid, sizeof(ssid));
+    http_getArg(request->url, "pass", pass, sizeof(pass));
+    http_setup(request, httpMimeTypeHTML);
+    poststr(request, "<!DOCTYPE html><html><head><meta charset='utf-8'>");
+    poststr(request, "<meta name='viewport' content='width=device-width,initial-scale=1'>");
+    poststr(request, "<title>NZ Lithium</title><style>body{background:#000;color:#fff;font-family:system-ui,Arial,sans-serif;margin:0;padding:40px;text-align:center}.logo{color:#39FF14;font-weight:800;font-size:23px;letter-spacing:2px}p{color:#ccc;max-width:320px;margin:22px auto;line-height:1.5}</style></head><body>");
+    poststr(request, "<div class='logo'>NZ LITHIUM</div>");
+    if (!haveSsid || ssid[0] == 0){
+        poststr(request, "<p>No network name was entered. Go back and enter your WiFi name.</p>");
+        poststr(request, "</body></html>");
+        return 0;
+    }
+    CFG_SetWiFiSSID(ssid);
+    CFG_SetWiFiPass(pass);
+    hprintf255(request, "<p>Saved. The monitor is restarting and will join <b style='color:#39FF14'>%s</b>.</p>", ssid);
+    poststr(request, "<p>This setup network will disappear. Reconnect your phone to your home WiFi, then open the app.</p>");
+    poststr(request, "</body></html>");
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: wifi setup -> joining '%s', rebooting", ssid);
+    RESET_ScheduleModuleReset(3);
+    return 0;
+}
+
 void JK_UART_Init(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
@@ -310,6 +364,8 @@ void JK_UART_Init(void){
     // (gateway_service.dart) is pointed at these same paths.
     HTTP_RegisterCallback("/nzl/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
     HTTP_RegisterCallback("/nzl/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
+    HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)
+    HTTP_RegisterCallback("/wifi",       HTTP_GET, JK_HttpWifiPage, 0); // branded WiFi setup page
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
