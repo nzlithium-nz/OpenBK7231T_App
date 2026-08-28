@@ -208,6 +208,35 @@ static commandResult_t CMD_JKsend(const void* context, const char* cmd, const ch
     return CMD_RES_OK;
 }
 
+// Switch the dongle between the app's two connection modes. Pure config +
+// reboot - it leans entirely on OpenBeken's tested behaviour (empty SSID boots
+// a stand-alone AP; a set SSID joins that network), so there is no WiFi HAL
+// change and nothing to brick. The AP is OPEN for now (no password) - securing
+// it with WPA2 is deferred.
+//   JKwifi ap                -> stand-alone AP (its own network, best local range)
+//   JKwifi lan <ssid> <pass> -> join a network (home WiFi)
+static commandResult_t CMD_JKwifi(const void* context, const char* cmd, const char* args, int cmdFlags){
+    Tokenizer_TokenizeString(args, TOKENIZER_ALLOW_QUOTES);
+    if (Tokenizer_GetArgsCount() < 1) return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+    const char* mode = Tokenizer_GetArg(0);
+    if (!strcmp(mode, "ap")){
+        CFG_SetWiFiSSID("");                 // empty SSID -> AP mode on next boot
+        CFG_SetWiFiPass("");
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: switching to stand-alone AP, rebooting");
+        RESET_ScheduleModuleReset(2);
+        return CMD_RES_OK;
+    }
+    if (!strcmp(mode, "lan")){
+        if (Tokenizer_GetArgsCount() < 3) return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+        CFG_SetWiFiSSID(Tokenizer_GetArg(1));
+        CFG_SetWiFiPass(Tokenizer_GetArg(2));
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: joining network '%s', rebooting", Tokenizer_GetArg(1));
+        RESET_ScheduleModuleReset(2);
+        return CMD_RES_OK;
+    }
+    return CMD_RES_BAD_ARGUMENT;
+}
+
 // Clean JSON for the NZ Lithium app. Served at /jk on port 80, so it works
 // identically whether the dongle is on the home LAN or is its own AP.
 // auth_required = 0: reading battery state is safe; control writes are gated
@@ -250,6 +279,7 @@ void JK_UART_Init(void){
     CMD_RegisterCommand("JKaddr", CMD_JKaddr, NULL);
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
+    CMD_RegisterCommand("JKwifi", CMD_JKwifi, NULL);         // ap / lan mode switch
     HTTP_RegisterCallback("/jk", HTTP_GET, JK_HttpJson, 0);   // clean JSON for the app
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
