@@ -1,12 +1,20 @@
 // JK BMS gateway driver for OpenBeken (Beken BK7238, salvaged DALY dongle).
 // -------------------------------------------------------------------------
-// Reads a JK BMS over its wired GPS/TTL port, which speaks MODBUS RTU
+// Reads a JK BMS over its wired P4 "GPS" port, which speaks MODBUS RTU
 // (NOT the BLE AA55 protocol): slave 1, 115200 8N1, function 0x03,
 // live block @ 0x1200 (110 regs = 220 bytes), values BIG-ENDIAN.
 // Register map bench-verified in the nzl_display project.
 //
-// UART: uses BK_UART_2 (UART_PORT_INDEX_1 = RX2/TX2 = GPIO0/1) so the log
-// UART (UART1/GPIO10-11) is left alone. Start with:  startDriver JKBMS
+// UART: uses BK_UART_2 (UART_PORT_INDEX_1 = P0 tx / P1 rx) so the log UART
+// (UART1 / P10-P11) is left alone. Start with:  startDriver JKBMS
+//
+// Diagnostics, because a Modbus slave answers a bad frame with total silence
+// (indistinguishable from a dead wire): the web page always reports how many
+// bytes arrived plus a hex dump, and the link parameters are settable at
+// runtime so probing needs no reflash:
+//     JKaddr <n>     slave address (try 0 - a JK answers on 0 too)
+//     JKbaud <n>     baud rate
+//     JKsend <hex>   send a raw frame, CRC appended automatically
 #include "../obk_config.h"
 
 #if ENABLE_DRIVER_JKBMS
@@ -20,13 +28,12 @@
 #include "drv_uart.h"
 #include "drv_jkbms.h"
 
-#define JK_UART_PORT      UART_PORT_INDEX_1   // BK_UART_2, GPIO0/1
+#define JK_UART_PORT      UART_PORT_INDEX_1   // BK_UART_2, P0/P1
 #define JK_BAUD           115200
 #define JK_SLAVE          1
 #define JK_FN_READ        0x03
 #define JK_REG_LIVE       0x1200
 #define JK_LIVE_REGS      110      // 220 bytes
-#define JK_LIVE_BYTES     220
 #define JK_RXBUF          320
 
 // live-block byte offsets
@@ -50,6 +57,10 @@
 #define LV_DSG_MOS    0xC1
 #define MAX_CELLS     32
 
+// link parameters, runtime-settable
+static int      g_slave = JK_SLAVE;
+static int      g_baud  = JK_BAUD;
+
 // decoded snapshot for the HTTP page
 static bool     g_valid = false;
 static uint32_t g_polls = 0, g_ok = 0, g_bad = 0;
@@ -59,7 +70,12 @@ static float    g_avgV, g_deltaV, g_tMos, g_tB1, g_tB2, g_remainAh, g_designAh;
 static uint32_t g_cycles, g_alarms;
 static int      g_chgMos, g_dsgMos;
 static uint16_t g_cellMv[MAX_CELLS];
-static char     g_lastErr[24] = "startup";
+static char     g_lastErr[40] = "startup";
+
+// rx diagnostics
+static int      g_rxSeen = 0;      // bytes waiting at the top of this poll
+static int      g_rxMax = 0;       // most bytes ever seen in one poll
+static char     g_rawHex[100] = "";
 
 // big-endian readers
 static uint16_t rdU16(const byte* p){ return (uint16_t)((p[0]<<8)|p[1]); }
@@ -76,12 +92,11 @@ static uint16_t jk_crc16(const byte* b, int n){
 
 static void jk_decode(const byte* p){
     uint32_t mask = rdU32(p + LV_CELL_MASK);
-    int good = 0; float mn = 99, mx = 0;
+    int good = 0;
     for (int c = 0; c < MAX_CELLS; c++){
         uint16_t mv = rdU16(p + LV_CELL_BASE + c*2);
         if (!(mask & (1UL << c)) || mv < 1000 || mv > 4600){ g_cellMv[c] = 0; continue; }
         g_cellMv[c] = mv; good++;
-        float v = mv / 1000.0f; if (v < mn) mn = v; if (v > mx) mx = v;
     }
     g_cells    = good;
     g_avgV     = rdU16(p + LV_CELL_AVG) / 1000.0f;
@@ -103,34 +118,41 @@ static void jk_decode(const byte* p){
     g_valid    = true;
 
     // publish key values as channels (for MQTT / automation)
-    CHANNEL_Set(1, g_soc, 0);                          // SOC %
-    CHANNEL_Set(2, (int)(g_packV * 100.0f + 0.5f), 0); // pack centivolts
-    CHANNEL_Set(3, (int)(g_packA * 100.0f), 0);        // current centiamps (signed)
-    CHANNEL_Set(4, (int)g_powerW, 0);                  // power W
+    CHANNEL_Set(1, g_soc, 0);                            // SOC %
+    CHANNEL_Set(2, (int)(g_packV * 100.0f + 0.5f), 0);   // pack centivolts
+    CHANNEL_Set(3, (int)(g_packA * 100.0f), 0);          // current centiamps (signed)
+    CHANNEL_Set(4, (int)g_powerW, 0);                    // power W
     CHANNEL_Set(5, (int)(g_deltaV * 1000.0f + 0.5f), 0); // cell delta mV
 }
 
 static bool jk_try_parse(void){
-    int cs = UART_GetDataSizeEx(JK_UART_PORT);
-    if (cs < 5) return false;
+    int cs = g_rxSeen;
+    if (cs == 0){ strcpy(g_lastErr, "SILENT - 0 bytes back"); return false; }
+    if (cs < 5){ snprintf(g_lastErr, sizeof(g_lastErr), "runt - only %i bytes", cs); return false; }
     // resync to our slave address
-    while (cs > 0 && UART_GetByteEx(JK_UART_PORT, 0) != JK_SLAVE){
+    while (cs > 0 && UART_GetByteEx(JK_UART_PORT, 0) != g_slave){
         UART_ConsumeBytesEx(JK_UART_PORT, 1); cs--;
     }
-    if (cs < 3) return false;
+    if (cs < 3){ strcpy(g_lastErr, "noise - no addr byte"); return false; }
     byte fn = UART_GetByteEx(JK_UART_PORT, 1);
-    if (fn & 0x80){ UART_ConsumeBytesEx(JK_UART_PORT, cs); strcpy(g_lastErr, "modbus exception"); return false; }
-    if (fn != JK_FN_READ){ UART_ConsumeBytesEx(JK_UART_PORT, 1); return false; }
+    if (fn & 0x80){
+        byte ex = UART_GetByteEx(JK_UART_PORT, 2);
+        UART_ConsumeBytesEx(JK_UART_PORT, cs);
+        // an exception reply is GOOD NEWS: the wiring works and it speaks Modbus
+        snprintf(g_lastErr, sizeof(g_lastErr), "modbus exception 0x%02X (link OK)", ex);
+        return false;
+    }
+    if (fn != JK_FN_READ){ UART_ConsumeBytesEx(JK_UART_PORT, 1); strcpy(g_lastErr, "bad function code"); return false; }
     byte nb = UART_GetByteEx(JK_UART_PORT, 2);
     int total = 3 + nb + 2;
-    if (cs < total) return false;                 // wait for the rest
+    if (cs < total){ snprintf(g_lastErr, sizeof(g_lastErr), "partial %i of %i bytes", cs, total); return false; }
     static byte buf[JK_RXBUF];
-    if (total > (int)sizeof(buf)){ UART_ConsumeBytesEx(JK_UART_PORT, cs); return false; }
+    if (total > (int)sizeof(buf)){ UART_ConsumeBytesEx(JK_UART_PORT, cs); strcpy(g_lastErr, "oversize frame"); return false; }
     for (int i = 0; i < total; i++) buf[i] = UART_GetByteEx(JK_UART_PORT, i);
     UART_ConsumeBytesEx(JK_UART_PORT, total);
     uint16_t got = buf[3+nb] | (buf[4+nb] << 8);
     if (got != jk_crc16(buf, 3+nb)){ strcpy(g_lastErr, "CRC mismatch"); return false; }
-    if (nb < 0xC2){ strcpy(g_lastErr, "short block"); return false; }
+    if (nb < 0xC2){ snprintf(g_lastErr, sizeof(g_lastErr), "short block (%i B)", nb); return false; }
     jk_decode(buf + 3);
     strcpy(g_lastErr, "ok");
     return true;
@@ -138,7 +160,7 @@ static bool jk_try_parse(void){
 
 static void jk_send_request(void){
     byte req[8];
-    req[0] = JK_SLAVE; req[1] = JK_FN_READ;
+    req[0] = g_slave; req[1] = JK_FN_READ;
     req[2] = JK_REG_LIVE >> 8; req[3] = JK_REG_LIVE & 0xFF;
     req[4] = JK_LIVE_REGS >> 8; req[5] = JK_LIVE_REGS & 0xFF;
     uint16_t c = jk_crc16(req, 6);
@@ -146,25 +168,80 @@ static void jk_send_request(void){
     for (int i = 0; i < 8; i++) UART_SendByteEx(JK_UART_PORT, req[i]);
 }
 
+static commandResult_t CMD_JKaddr(const void* context, const char* cmd, const char* args, int cmdFlags){
+    Tokenizer_TokenizeString(args, 0);
+    if (Tokenizer_GetArgsCount() >= 1) g_slave = Tokenizer_GetArgInteger(0);
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: slave address now %i", g_slave);
+    return CMD_RES_OK;
+}
+
+static commandResult_t CMD_JKbaud(const void* context, const char* cmd, const char* args, int cmdFlags){
+    Tokenizer_TokenizeString(args, 0);
+    if (Tokenizer_GetArgsCount() >= 1) g_baud = Tokenizer_GetArgInteger(0);
+    UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: baud now %i", g_baud);
+    return CMD_RES_OK;
+}
+
+// JKsend 01 03 12 00 00 6E   -> CRC appended, frame sent, reply lands in the dump
+static commandResult_t CMD_JKsend(const void* context, const char* cmd, const char* args, int cmdFlags){
+    byte f[32]; int n = 0;
+    while (*args && n < 30)
+        f[n++] = CMD_ParseOrExpandHexByte(&args);
+    if (n == 0) return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+    uint16_t c = jk_crc16(f, n);
+    f[n++] = c & 0xFF; f[n++] = c >> 8;
+    for (int i = 0; i < n; i++) UART_SendByteEx(JK_UART_PORT, f[i]);
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: sent %i raw bytes", n);
+    return CMD_RES_OK;
+}
+
 void JK_UART_Init(void){
-    UART_InitUARTEx(JK_UART_PORT, JK_BAUD, 0, false);
+    UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
-    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS driver started on BK_UART_2 (GPIO0/1) @ %i", JK_BAUD);
+    CMD_RegisterCommand("JKaddr", CMD_JKaddr, NULL);
+    CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
+    CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
 void JK_UART_RunEverySecond(void){
     g_polls++;
+
+    // snapshot what arrived since the last request, before touching the buffer
+    g_rxSeen = UART_GetDataSizeEx(JK_UART_PORT);
+    if (g_rxSeen > g_rxMax) g_rxMax = g_rxSeen;
+    {
+        int n = g_rxSeen > 28 ? 28 : g_rxSeen;
+        int used = 0;
+        g_rawHex[0] = 0;
+        for (int i = 0; i < n && used < (int)sizeof(g_rawHex) - 4; i++)
+            used += snprintf(g_rawHex + used, sizeof(g_rawHex) - used, "%02X ", UART_GetByteEx(JK_UART_PORT, i));
+    }
+
     if (jk_try_parse()) g_ok++; else g_bad++;
-    // keep the port set up, then poll again
-    UART_InitUARTEx(JK_UART_PORT, JK_BAUD, 0, false);
+
+    // drop anything we could not make sense of, so the next reply starts clean
+    {
+        int left = UART_GetDataSizeEx(JK_UART_PORT);
+        if (left > 0) UART_ConsumeBytesEx(JK_UART_PORT, left);
+    }
+
+    UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     jk_send_request();
 }
 
 void JK_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState){
     if (bPreState) return;
     hprintf255(request, "<h4>JK BMS gateway</h4>");
-    hprintf255(request, "<h5>link: %s &middot; polls %u &middot; ok %u &middot; bad %u</h5>",
+    hprintf255(request, "<h5>link: <b>%s</b> &middot; polls %u &middot; ok %u &middot; bad %u</h5>",
                g_lastErr, g_polls, g_ok, g_bad);
+    hprintf255(request, "<h5>rx: %i bytes now, %i peak &middot; addr %i &middot; %i baud &middot; UART2 P0tx/P1rx</h5>",
+               g_rxSeen, g_rxMax, g_slave, g_baud);
+    if (g_rxMax == 0)
+        hprintf255(request, "<h5>nothing has ever arrived - check P1 is on the BMS TX (P4 pin 3) and GND is common</h5>");
+    else
+        hprintf255(request, "<h5>raw: %s</h5>", g_rawHex);
     if (!g_valid){ hprintf255(request, "<h5>no valid battery data yet</h5>"); return; }
     hprintf255(request, "<h5>Pack: <b>%.2f V</b> &nbsp; <b>%.2f A</b> &nbsp; %.0f W</h5>",
                g_packV, g_packA, g_powerW);
@@ -174,7 +251,7 @@ void JK_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState)
                g_cells, g_avgV, g_deltaV * 1000.0f);
     hprintf255(request, "<h5>Temps MOS %.1f / %.1f / %.1f C &middot; MOS chg %s dsg %s</h5>",
                g_tMos, g_tB1, g_tB2, g_chgMos ? "ON" : "off", g_dsgMos ? "ON" : "off");
-    if (g_alarms) hprintf255(request, "<h5 style='color:red'>alarm word 0x%08X</h5>", g_alarms);
+    if (g_alarms) hprintf255(request, "<h5>alarm word 0x%08X</h5>", g_alarms);
 }
 
 #endif // ENABLE_DRIVER_JKBMS
