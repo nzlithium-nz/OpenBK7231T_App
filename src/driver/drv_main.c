@@ -2,6 +2,7 @@
 #include "../logging/logging.h"
 #include "drv_bl0937.h"
 #include "drv_bl0942.h"
+#include "drv_jkbms.h"
 #include "drv_bl0939.h"
 #include "drv_bl_shared.h"
 #include "drv_neo6m.h"
@@ -574,6 +575,22 @@ static driver_t g_drivers[] = {
 	BL0942_UART_Init,                        // Init
 	BL0942_UART_RunEverySecond,              // onEverySecond
 	BL09XX_AppendInformationToHTTPIndexPage, // appendInformationToHTTPIndexPage
+	NULL,                                    // runQuickTick
+	NULL,                                    // stopFunction
+	NULL,                                    // onChannelChanged
+	NULL,                                    // onHassDiscovery
+	false,                                   // loaded
+	},
+#endif
+#if ENABLE_DRIVER_JKBMS
+	//drvdetail:{"name":"JKBMS",
+	//drvdetail:"title":"JK BMS gateway",
+	//drvdetail:"descr":"Reads a JK BMS over its wired Modbus-RTU GPS/TTL port (BK_UART_2, GPIO0/1) and shows pack V/A, SOC, cells, temps on the web page + MQTT channels.",
+	//drvdetail:"requires":""}
+	{ "JKBMS",                               // Driver Name
+	JK_UART_Init,                            // Init
+	JK_UART_RunEverySecond,                  // onEverySecond
+	JK_AppendInformationToHTTPIndexPage,     // appendInformationToHTTPIndexPage
 	NULL,                                    // runQuickTick
 	NULL,                                    // stopFunction
 	NULL,                                    // onChannelChanged
