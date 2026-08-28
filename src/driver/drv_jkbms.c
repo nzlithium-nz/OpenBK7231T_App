@@ -70,7 +70,16 @@ static float    g_avgV, g_deltaV, g_tMos, g_tB1, g_tB2, g_remainAh, g_designAh;
 static uint32_t g_cycles, g_alarms;
 static int      g_chgMos, g_dsgMos;
 static uint16_t g_cellMv[MAX_CELLS];
+static int      g_cellMinIdx = -1, g_cellMaxIdx = -1;
 static char     g_lastErr[40] = "startup";
+
+// Rolling window of recent poll results. Cumulative totals alone are
+// misleading: a link that was broken for an hour and has since been fixed
+// still shows a huge 'bad' count, which reads as an ongoing fault when it is
+// actually ancient history. This says what the link is doing RIGHT NOW.
+#define JK_HIST 60
+static uint8_t  g_hist[JK_HIST];
+static int      g_histPos = 0, g_histLen = 0;
 
 // rx diagnostics
 static int      g_rxSeen = 0;      // bytes waiting at the top of this poll
@@ -92,11 +101,14 @@ static uint16_t jk_crc16(const byte* b, int n){
 
 static void jk_decode(const byte* p){
     uint32_t mask = rdU32(p + LV_CELL_MASK);
-    int good = 0;
+    int good = 0; uint16_t lo = 0xFFFF, hi = 0;
+    g_cellMinIdx = g_cellMaxIdx = -1;
     for (int c = 0; c < MAX_CELLS; c++){
         uint16_t mv = rdU16(p + LV_CELL_BASE + c*2);
         if (!(mask & (1UL << c)) || mv < 1000 || mv > 4600){ g_cellMv[c] = 0; continue; }
         g_cellMv[c] = mv; good++;
+        if (mv < lo){ lo = mv; g_cellMinIdx = c; }
+        if (mv > hi){ hi = mv; g_cellMaxIdx = c; }
     }
     g_cells    = good;
     g_avgV     = rdU16(p + LV_CELL_AVG) / 1000.0f;
@@ -219,7 +231,13 @@ void JK_UART_RunEverySecond(void){
             used += snprintf(g_rawHex + used, sizeof(g_rawHex) - used, "%02X ", UART_GetByteEx(JK_UART_PORT, i));
     }
 
-    if (jk_try_parse()) g_ok++; else g_bad++;
+    {
+        bool good = jk_try_parse();
+        if (good) g_ok++; else g_bad++;
+        g_hist[g_histPos] = good ? 1 : 0;
+        g_histPos = (g_histPos + 1) % JK_HIST;
+        if (g_histLen < JK_HIST) g_histLen++;
+    }
 
     // drop anything we could not make sense of, so the next reply starts clean
     {
@@ -234,8 +252,14 @@ void JK_UART_RunEverySecond(void){
 void JK_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState){
     if (bPreState) return;
     hprintf255(request, "<h4>JK BMS gateway</h4>");
-    hprintf255(request, "<h5>link: <b>%s</b> &middot; polls %u &middot; ok %u &middot; bad %u</h5>",
-               g_lastErr, g_polls, g_ok, g_bad);
+    {
+        int rec = 0, i;
+        for (i = 0; i < g_histLen; i++) rec += g_hist[i];
+        hprintf255(request, "<h5>link: <b>%s</b> &middot; last %i polls: <b>%i ok</b></h5>",
+                   g_lastErr, g_histLen, rec);
+    }
+    hprintf255(request, "<h5>since boot: %u polls &middot; %u ok &middot; %u bad</h5>",
+               (unsigned int)g_polls, (unsigned int)g_ok, (unsigned int)g_bad);
     hprintf255(request, "<h5>rx: %i bytes now, %i peak &middot; addr %i &middot; %i baud &middot; UART2 P0tx/P1rx</h5>",
                g_rxSeen, g_rxMax, g_slave, g_baud);
     if (g_rxMax == 0)
@@ -246,12 +270,23 @@ void JK_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState)
     hprintf255(request, "<h5>Pack: <b>%.2f V</b> &nbsp; <b>%.2f A</b> &nbsp; %.0f W</h5>",
                g_packV, g_packA, g_powerW);
     hprintf255(request, "<h5>SOC %i%% &middot; SOH %i%% &middot; %.1f / %.1f Ah &middot; %u cyc</h5>",
-               g_soc, g_soh, g_remainAh, g_designAh, g_cycles);
+               g_soc, g_soh, g_remainAh, g_designAh, (unsigned int)g_cycles);
     hprintf255(request, "<h5>Cells %i &middot; avg %.3f V &middot; delta %.0f mV</h5>",
                g_cells, g_avgV, g_deltaV * 1000.0f);
+    if (g_cells){
+        int c;
+        hprintf255(request, "<h5>mV: ");
+        for (c = 0; c < MAX_CELLS; c++){
+            if (!g_cellMv[c]) continue;
+            if (c == g_cellMaxIdx)      hprintf255(request, "<b>%i</b>(hi) ", g_cellMv[c]);
+            else if (c == g_cellMinIdx) hprintf255(request, "<b>%i</b>(lo) ", g_cellMv[c]);
+            else                        hprintf255(request, "%i ", g_cellMv[c]);
+        }
+        hprintf255(request, "</h5>");
+    }
     hprintf255(request, "<h5>Temps MOS %.1f / %.1f / %.1f C &middot; MOS chg %s dsg %s</h5>",
                g_tMos, g_tB1, g_tB2, g_chgMos ? "ON" : "off", g_dsgMos ? "ON" : "off");
-    if (g_alarms) hprintf255(request, "<h5>alarm word 0x%08X</h5>", g_alarms);
+    if (g_alarms) hprintf255(request, "<h5>alarm word 0x%08X</h5>", (unsigned int)g_alarms);
 }
 
 #endif // ENABLE_DRIVER_JKBMS
