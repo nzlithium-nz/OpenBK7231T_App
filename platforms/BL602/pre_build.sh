@@ -49,3 +49,49 @@ if [ -f "$LWIP_MK" ]; then
 else
 	echo "PREBUILD BL602: WARN lwip component makefile not found: $LWIP_MK"
 fi
+
+# --- NZL debug/crystal patches --------------------------------------------
+# The DALY BL602 dongle has a 32MHz crystal and its only usable debug adapter
+# is a classic CP2102 (<=1Mbaud). The SDK logs at 2000000 which that adapter
+# cannot read. Drop the stdio/log console to 115200 so it is readable, and set
+# the bootheader crystal to 32M (xtal_type 4=40M -> 2=32M).
+
+# 1) hardcoded early stdio console baud (printf path)
+BFL_MAIN="sdk/OpenBL602/components/platform/soc/bl602/bl602/bfl_main.c"
+if [ -f "$BFL_MAIN" ]; then
+	if grep -q 'uart_stdio, 0, 16, 7, 2000000' "$BFL_MAIN"; then
+		echo "PREBUILD BL602: setting stdio console 2000000 -> 115200 in bfl_main.c"
+		sed -i 's/uart_stdio, 0, 16, 7, 2000000/uart_stdio, 0, 16, 7, 115200/' "$BFL_MAIN"
+	else
+		echo "PREBUILD BL602: WARN uart_stdio 2000000 decl not found in $BFL_MAIN"
+	fi
+else
+	echo "PREBUILD BL602: WARN $BFL_MAIN not found"
+fi
+
+# 2) device-tree /dev/ttyS0 baud (vfs console path) - only ttyS0 is 2000000
+DTS="sdk/OpenBL602/image_conf/bl602/bl_factory_params_IoTKitA_40M.dts"
+if [ -f "$DTS" ]; then
+	if grep -q 'baudrate = <2000000>' "$DTS"; then
+		echo "PREBUILD BL602: setting dts ttyS0 baudrate 2000000 -> 115200"
+		sed -i 's/baudrate = <2000000>/baudrate = <115200>/' "$DTS"
+	else
+		echo "PREBUILD BL602: note: no 2000000 baudrate in dts (already patched?)"
+	fi
+else
+	echo "PREBUILD BL602: WARN $DTS not found"
+fi
+
+# 3) bootheader crystal 40M -> 32M
+EFCONF="sdk/OpenBL602/image_conf/bl602/efuse_bootheader_cfg.conf"
+if [ -f "$EFCONF" ]; then
+	if grep -q '^xtal_type = 4' "$EFCONF"; then
+		echo "PREBUILD BL602: setting bootheader xtal_type 4(40M) -> 2(32M)"
+		sed -i 's/^xtal_type = 4/xtal_type = 2/' "$EFCONF"
+	else
+		echo "PREBUILD BL602: note: xtal_type already not 4 in efuse_bootheader_cfg.conf"
+	fi
+else
+	echo "PREBUILD BL602: WARN $EFCONF not found"
+fi
+# --------------------------------------------------------------------------

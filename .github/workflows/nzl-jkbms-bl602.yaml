@@ -29,18 +29,20 @@ jobs:
       - name: Show outputs
         run: ls -la output/jkbms-bl602/
 
-      - name: Package full BL602 build_out for inspection (find the 32M variant)
+      - name: Collect whole-flash image + verify console/xtal patches
         run: |
           APP=sdk/OpenBL602/customer_app/bl602_sharedApp
+          # publish the complete flash image(s) so we can flash raw at 0x0
+          cp "$APP"/build_out/whole_*.bin output/jkbms-bl602/ 2>/dev/null || true
           {
+            echo "=== whole images ==="
+            ls -la "$APP"/build_out/whole_*.bin 2>/dev/null
+            echo "=== console baud in built dts (should be 115200) ==="
+            find "$APP/build_out" -name '*.dts' -exec grep -H 'baudrate' {} \; 2>/dev/null | head
+            echo "=== bootheader xtal_type in generated ini (2=32M) ==="
+            grep -i 'xtal_type' "$APP"/build_out/*bootheader*.ini 2>/dev/null | head
             echo "=== build_out tree ==="
             find "$APP/build_out" -maxdepth 4 -type f | sort
-            echo "=== ota dts variants ==="
-            ls -la "$APP/build_out/ota" 2>/dev/null
-            echo "=== .dts files in SDK ==="
-            find "$APP" sdk/OpenBL602/components -name '*.dts' 2>/dev/null | head -40
-            echo "=== xtal refs (40M/32M) in SDK dts ==="
-            grep -rlniE "40000000|32000000|xtal" sdk/OpenBL602 2>/dev/null | grep -iE "dts|clock|xtal" | head -20
           } > output/jkbms-bl602/bl602_tree.txt 2>&1
           tar czf output/jkbms-bl602/bl602_build_out.tgz -C "$APP" build_out 2>/dev/null || true
           ls -la output/jkbms-bl602/
