@@ -1,0 +1,41 @@
+name: NZL JK BMS gateway (BL602)
+
+on:
+  push:
+    branches: [ jkbms ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build OpenBL602 + JKBMS driver
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Source checkout
+        uses: actions/checkout@v5
+
+      # The BL602 (Bouffalo) build tooling needs Python 3.10 (matches upstream)
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          architecture: 'x64'
+          cache: 'pip'
+
+      - name: Build
+        run: make APP_VERSION=jkbms-bl602 APP_NAME=OpenBL602 OpenBL602
+
+      - name: Show outputs
+        run: ls -la output/jkbms-bl602/
+
+      - name: Publish as a release (public, no auth needed to download)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete jkbms-bl602-latest --yes --cleanup-tag || true
+          gh release create jkbms-bl602-latest \
+            --target "$GITHUB_SHA" \
+            --title "JK BMS gateway (BL602) - build $GITHUB_SHA" \
+            --notes "OpenBeken for the BL602 DALY DL-WIFI+BT dongle with the JKBMS driver. Flash OpenBL602_jkbms-bl602.bin over UART (IO8 high + reset; bflb-mcu-tool --chipname bl602). Then: StartupCommand \"startDriver JKBMS\" 1" \
+            output/jkbms-bl602/*
