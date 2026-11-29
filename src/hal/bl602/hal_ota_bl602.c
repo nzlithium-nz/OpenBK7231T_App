@@ -5,6 +5,7 @@
 #include "../../new_cfg.h"
 #include "../../httpserver/new_http.h"
 #include "../../logging/logging.h"
+#include "../hal_generic.h"	// HAL_Run_WDT() - feed watchdog during OTA
 #include "lwip/sockets.h"
 #if PLATFORM_BL_NEW
 #include "bflb_boot2.h"
@@ -184,7 +185,9 @@ int http_rest_post_flash(http_request_t* request, int startaddr, int maxaddr)
 		{
 			erase_len = 0x10000; //Erase in 64kb chunks
 		}
+		HAL_Run_WDT();	// feed 3s watchdog before the long (XIP-off) block erase
 		bl_mtd_erase(handle, erase_offset, erase_len);
+		HAL_Run_WDT();	// and again right after
 		printf("[OTA] Erased:  %lu / %lu \r\n", erase_offset, erase_len);
 		erase_offset += erase_len;
 		rtos_delay_milliseconds(10);
@@ -284,6 +287,7 @@ int http_rest_post_flash(http_request_t* request, int startaddr, int maxaddr)
 		startaddr += writelen;
 		towrite -= writelen;
 
+		HAL_Run_WDT();	// feed 3s watchdog each write/recv chunk during OTA
 		taskYIELD();
 
 		if (towrite > 0)
@@ -320,6 +324,7 @@ int http_rest_post_flash(http_request_t* request, int startaddr, int maxaddr)
 	printf("[OTA] [TCP] prepare OTA partition info\r\n");
 	ptEntry.len = total;
 	printf("[OTA] [TCP] Update PARTITION, partition len is %lu\r\n", ptEntry.len);
+	HAL_Run_WDT();	// feed before the partition-table flash commit
 	hal_boot2_update_ptable(&ptEntry);
 	printf("[OTA] [TCP] Rebooting\r\n");
 	//close_ota();
