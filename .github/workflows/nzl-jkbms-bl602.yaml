@@ -24,7 +24,22 @@ jobs:
           cache: 'pip'
 
       - name: Build
-        run: make APP_VERSION=jkbms-bl602 APP_NAME=OpenBL602 OpenBL602
+        run: |
+          set -o pipefail
+          make APP_VERSION=jkbms-bl602 APP_NAME=OpenBL602 OpenBL602 2>&1 | tee build.log
+
+      - name: Publish build log on failure (public, no auth to read)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          grep -nE "error:|Error|undefined reference|overflow|No such file|will not fit|collect2" build.log | tail -60 > build_errors.txt || true
+          gh release delete jkbms-bl602-buildlog --yes --cleanup-tag || true
+          gh release create jkbms-bl602-buildlog \
+            --target "$GITHUB_SHA" \
+            --title "BL602 build log $GITHUB_SHA" \
+            --notes "stdout+stderr of the failed make, plus filtered error lines" \
+            build.log build_errors.txt
 
       - name: Show outputs
         run: ls -la output/jkbms-bl602/
