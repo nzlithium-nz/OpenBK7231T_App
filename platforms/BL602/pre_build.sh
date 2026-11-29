@@ -212,7 +212,11 @@ if [ -f "$PC" ]; then
 		echo "PREBUILD BL602: proj_config CONFIG_BT already enabled"
 	else
 		echo "PREBUILD BL602: enabling CONFIG_BT peripheral in proj_config.mk"
-		sed -i 's/^CONFIG_BT:=0/CONFIG_BT:=1\nCONFIG_BT_PERIPHERAL:=1\nCONFIG_BT_CONN:=1/' "$PC"
+		# CONFIG_BT_STACK_CLI:=0 is REQUIRED: ble_common.mk defaults it to 1 (?=1),
+		# which pulls in blestack's ble_cli_cmds.c -> needs cli.h (cli component we
+		# don't include). Setting it 0 here (proj_config is read first) excludes the
+		# BLE CLI sources: builds clean + lighter. No debug CLI needed on the dongle.
+		sed -i 's/^CONFIG_BT:=0/CONFIG_BT:=1\nCONFIG_BT_PERIPHERAL:=1\nCONFIG_BT_CONN:=1\nCONFIG_BT_STACK_CLI:=0/' "$PC"
 	fi
 else
 	echo "PREBUILD BL602: WARN proj_config.mk not found: $PC"
