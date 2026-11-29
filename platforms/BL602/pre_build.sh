@@ -172,3 +172,62 @@ else
 	echo "PREBUILD BL602: WARN partition toml not found: $PART"
 fi
 # --------------------------------------------------------------------------
+
+# --- NZL Phase 2: enable BLE peripheral (advertise + GATT) -----------------
+# The bl602_sharedApp target already includes components/network/ble/ble_common.mk
+# but ships with CONFIG_BT:=0 and, unlike the SDK's BLE demos, its Makefile lacks
+# the controller+host link components. Here we: (1) drop in our peripheral source,
+# (2) add the BLE link components under CONFIG_BT, (3) flip the BT config flags,
+# (4) call OBK_BLE_Start() right after Main_Init() (WiFi fw already up -> coexist).
+SA="sdk/OpenBL602/customer_app/bl602_sharedApp"
+SAD="$SA/bl602_sharedApp"
+BLE_SRC="platforms/BL602/obk_ble.c"
+
+# (1) peripheral source into the app dir (sharedApp compiles all .c in it)
+if [ -f "$BLE_SRC" ]; then
+	echo "PREBUILD BL602: installing obk_ble.c into sharedApp"
+	cp "$BLE_SRC" "$SAD/obk_ble.c"
+else
+	echo "PREBUILD BL602: WARN $BLE_SRC not found"
+fi
+
+# (2) link the controller + host stack when CONFIG_BT=1 (std = full controller;
+#     switch to blecontroller_602_m0s1 if flash/RAM gets tight - peripheral-only, lighter)
+MKF="$SA/Makefile"
+if [ -f "$MKF" ]; then
+	if grep -q 'blecontroller_602_std blestack' "$MKF"; then
+		echo "PREBUILD BL602: Makefile BLE components already present"
+	else
+		echo "PREBUILD BL602: adding BLE link components to sharedApp Makefile"
+		sed -i '/INCLUDE_COMPONENTS += $(PROJECT_NAME)/a ifeq ($(CONFIG_BT),1)\nINCLUDE_COMPONENTS += blecontroller_602_std blestack\nendif' "$MKF"
+	fi
+else
+	echo "PREBUILD BL602: WARN sharedApp Makefile not found: $MKF"
+fi
+
+# (3) flip BT flags: enable, peripheral role, one connection
+PC="$SA/proj_config.mk"
+if [ -f "$PC" ]; then
+	if grep -q '^CONFIG_BT:=1' "$PC"; then
+		echo "PREBUILD BL602: proj_config CONFIG_BT already enabled"
+	else
+		echo "PREBUILD BL602: enabling CONFIG_BT peripheral in proj_config.mk"
+		sed -i 's/^CONFIG_BT:=0/CONFIG_BT:=1\nCONFIG_BT_PERIPHERAL:=1\nCONFIG_BT_CONN:=1/' "$PC"
+	fi
+else
+	echo "PREBUILD BL602: WARN proj_config.mk not found: $PC"
+fi
+
+# (4) start BLE right after Main_Init()
+MAIN="$SAD/main.c"
+if [ -f "$MAIN" ]; then
+	if grep -q 'OBK_BLE_Start();' "$MAIN"; then
+		echo "PREBUILD BL602: main.c already calls OBK_BLE_Start()"
+	else
+		echo "PREBUILD BL602: hooking OBK_BLE_Start() after Main_Init() in main.c"
+		sed -i 's/^[[:space:]]*Main_Init();/&\n\textern void OBK_BLE_Start(void);\n\tOBK_BLE_Start();/' "$MAIN"
+	fi
+else
+	echo "PREBUILD BL602: WARN sharedApp main.c not found: $MAIN"
+fi
+# --------------------------------------------------------------------------
