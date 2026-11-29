@@ -82,16 +82,93 @@ else
 	echo "PREBUILD BL602: WARN $DTS not found"
 fi
 
-# 3) bootheader crystal 40M -> 32M
-EFCONF="sdk/OpenBL602/image_conf/bl602/efuse_bootheader_cfg.conf"
-if [ -f "$EFCONF" ]; then
-	if grep -q '^xtal_type = 4' "$EFCONF"; then
-		echo "PREBUILD BL602: setting bootheader xtal_type 4(40M) -> 2(32M)"
-		sed -i 's/^xtal_type = 4/xtal_type = 2/' "$EFCONF"
-	else
-		echo "PREBUILD BL602: note: xtal_type already not 4 in efuse_bootheader_cfg.conf"
-	fi
+# NOTE: the DALY dongle crystal is 40 MHz (native xtal_type=4) - do NOT force
+# 32M; that was the original bricking mistake. Leave the bootheader at 40M.
+
+# 3) Partition resize for BLE headroom (Phase 1).
+# The 484K 'media' (LittleFS) is unused here ("lfs absent"); reclaim it and grow
+# the FW slots so a WiFi+BLE app fits: slot0 (XIP run) 0xC8000->0x100000 (1MB),
+# slot1 (OTA compressed staging) 0x88000->0x90000 (576K). PSM/KEY/DATA/factory
+# stay at their original offsets so no config/cal partition moves.
+PART="sdk/OpenBL602/image_conf/bl602/partition_cfg_2M.toml"
+if [ -f "$PART" ]; then
+	echo "PREBUILD BL602: rewriting partition table for BLE headroom (1MB FW slot0)"
+	cat > "$PART" <<'TOML'
+[pt_table]
+address0 = 0xE000
+address1 = 0xF000
+
+[[pt_entry]]
+type = 0
+name = "FW"
+device = 0
+address0 = 0x10000
+size0 = 0x100000
+address1 = 0x110000
+size1 = 0x90000
+len = 0
+
+[[pt_entry]]
+type = 1
+name = "mfg"
+device = 0
+address0 = 0x1A0000
+size0 = 0x10000
+address1 = 0
+size1 = 0
+len = 0
+
+[[pt_entry]]
+type = 2
+name = "media"
+device = 0
+address0 = 0x1B0000
+size0 = 0x39000
+address1 = 0
+size1 = 0
+len = 0
+
+[[pt_entry]]
+type = 3
+name = "PSM"
+device = 0
+address0 = 0x1E9000
+size0 = 0x8000
+address1 = 0
+size1 = 0
+len = 0
+
+[[pt_entry]]
+type = 4
+name = "KEY"
+device = 0
+address0 = 0x1F1000
+size0 = 0x2000
+address1 = 0
+size1 = 0
+len = 0
+
+[[pt_entry]]
+type = 5
+name = "DATA"
+device = 0
+address0 = 0x1F3000
+size0 = 0x5000
+address1 = 0
+size1 = 0
+len = 0
+
+[[pt_entry]]
+type = 6
+name = "factory"
+device = 0
+address0 = 0x1F8000
+size0 = 0x8000
+address1 = 0
+size1 = 0
+len = 0
+TOML
 else
-	echo "PREBUILD BL602: WARN $EFCONF not found"
+	echo "PREBUILD BL602: WARN partition toml not found: $PART"
 fi
 # --------------------------------------------------------------------------
