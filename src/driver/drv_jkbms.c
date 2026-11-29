@@ -401,6 +401,67 @@ void JK_UART_RunEverySecond(void){
     jk_send_request();
 }
 
+// ---- BLE clone frame (Phase 3) -----------------------------------------
+// Build the 300-byte JK02 cell-info frame (type 0x02) that the NZ Lithium app's
+// BLE parser expects (nzlithium_app lib/services/bms_protocol.dart), from the
+// live Modbus snapshot. The BLE peripheral (platforms/BL602/obk_ble.c) serves
+// this on the JK GATT (service FFE0 / char FFE1) so the app connects to the
+// dongle as if it were the BMS. Little-endian throughout. Returns 1 if g_valid.
+int JK_BuildBleCellInfoFrame(unsigned char* f /* [300] */){
+    int i, sum, ncells;
+    uint32_t u; int32_t cur_ma; int16_t t;
+    uint16_t cellmv[MAX_CELLS];
+    int soc, chg, dsg; uint32_t remain_mah, pack_mv, cycles, alarms;
+    float tmos, tbat;
+
+    if (g_valid){
+        for (i=0;i<MAX_CELLS;i++) cellmv[i]=g_cellMv[i];
+        soc=g_soc; remain_mah=(uint32_t)(g_remainAh*1000.0f);
+        pack_mv=(uint32_t)(g_packV*1000.0f); cur_ma=(int32_t)(g_packA*1000.0f);
+        cycles=g_cycles; alarms=g_alarms; tmos=g_tMos; tbat=g_tB1;
+        chg=g_chgMos; dsg=g_dsgMos;
+    } else {
+        // No live Modbus data yet (driver not started / BMS not wired): serve a
+        // recognizable TEST pattern so the BLE GATT clone can be proven from the
+        // app on its own. Real values replace this the moment g_valid is true.
+        static const uint16_t demo[4] = { 3300, 3312, 3305, 3296 };
+        for (i=0;i<MAX_CELLS;i++) cellmv[i] = (i<4) ? demo[i] : 0;
+        soc=57; remain_mah=171000; pack_mv=13213; cur_ma=2500;
+        cycles=42; alarms=0; tmos=21.5f; tbat=22.1f; chg=1; dsg=1;
+    }
+
+    ncells=0; for (i=0;i<MAX_CELLS;i++) if (cellmv[i]) ncells++;
+    (void)ncells;
+
+    memset(f, 0, 300);
+    f[0]=0x55; f[1]=0xAA; f[2]=0xEB; f[3]=0x90; f[4]=0x02;   // SOF + type 0x02
+    for (i=0;i<MAX_CELLS;i++){                               // cells @6 : LE mV each
+        f[6+i*2]   = (byte)(cellmv[i] & 0xFF);
+        f[6+i*2+1] = (byte)((cellmv[i] >> 8) & 0xFF);
+    }
+    f[103] = (byte)soc;                                      // SOC %
+    u=remain_mah;                                            // remaining mAh @104
+    f[104]=(byte)u; f[105]=(byte)(u>>8); f[106]=(byte)(u>>16); f[107]=(byte)(u>>24);
+    u=pack_mv;                                               // pack mV @118
+    f[118]=(byte)u; f[119]=(byte)(u>>8); f[120]=(byte)(u>>16); f[121]=(byte)(u>>24);
+    f[126]=(byte)cur_ma; f[127]=(byte)(cur_ma>>8);           // current mA @126 (+=charge)
+    f[128]=(byte)(cur_ma>>16); f[129]=(byte)(cur_ma>>24);
+    u=cycles;                                               // cycles @132
+    f[132]=(byte)u; f[133]=(byte)(u>>8); f[134]=(byte)(u>>16); f[135]=(byte)(u>>24);
+    u=alarms;                                               // alarm flags @136
+    f[136]=(byte)u; f[137]=(byte)(u>>8); f[138]=(byte)(u>>16); f[139]=(byte)(u>>24);
+    t=(int16_t)(tmos*10.0f + 2731.0f);                      // MOS temp @144 (raw=C*10+2731)
+    f[144]=(byte)t; f[145]=(byte)(t>>8);
+    t=(int16_t)(tbat*10.0f + 2731.0f);                      // battery temp1 @146
+    f[146]=(byte)t; f[147]=(byte)(t>>8);
+    f[166]=(byte)(chg?1:0);                                 // charge MOS @166
+    f[167]=(byte)(dsg?1:0);                                 // discharge MOS @167
+    f[168]=0;                                               // balancing @168
+    sum=0; for(i=0;i<299;i++) sum += f[i];                  // checksum @299
+    f[299]=(byte)(sum & 0xFF);
+    return g_valid ? 1 : 0;
+}
+
 void JK_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState){
     if (bPreState) return;
     hprintf255(request, "<h4>JK BMS gateway</h4>");
