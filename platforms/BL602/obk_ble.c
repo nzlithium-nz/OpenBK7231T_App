@@ -51,7 +51,10 @@ extern int JK_BuildBleCellInfoFrame(unsigned char *f /* [300] */);
 
 static struct bt_conn *s_conn = NULL;
 static volatile bool s_notify_en = false;
-static char s_name[24] = "NZL_BMS";
+/* Name MUST contain "nzlfp" (case-insensitive): the NZ Lithium app's scan
+   screen filters BLE results on platformName.contains('nzlfp') - see
+   nzlithium_app lib/screens/scan_screen.dart. Else the dongle is hidden. */
+static char s_name[24] = "NzLfp-BMS";
 static uint8_t s_frame[JK_FRAME_LEN];
 
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
