@@ -16,7 +16,14 @@
 // it was 0x800 - 2048 - until 23 10 2022
 // The larger stack size for handling HTTP request is needed, for example, for commands
 // See: https://github.com/openshwprojects/OpenBK7231T_App/issues/314
+#if PLATFORM_BL602 || PLATFORM_BL616
+// BL602 web OTA runs the whole flash-write chain (lwip recv -> SW SHA256 ->
+// bl_mtd_write -> flash driver) on this thread; 8192 overflows and the chip
+// faults at vEnvironmentCall (FreeRTOS yield) with a blown stack pointer.
+#define HTTP_CLIENT_STACK_SIZE 24576
+#else
 #define HTTP_CLIENT_STACK_SIZE 8192
+#endif
 
 #if PLATFORM_XR809 || PLATFORM_XR872
 
