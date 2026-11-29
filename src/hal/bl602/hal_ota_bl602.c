@@ -7,6 +7,8 @@
 #include "../../logging/logging.h"
 #include "../hal_generic.h"	// HAL_Run_WDT() - feed watchdog during OTA
 #include "lwip/sockets.h"
+#include "lwip/ip_addr.h"
+#include "lwip/inet.h"
 #if PLATFORM_BL_NEW
 #include "bflb_boot2.h"
 #include "bflb_mtd.h"
@@ -338,6 +340,109 @@ int http_rest_post_flash(http_request_t* request, int startaddr, int maxaddr)
 	poststr(request, NULL);
 	CFG_IncrementOTACount();
 	return 0;
+}
+
+// --- NZL: pull-OTA for BL602 ------------------------------------------------
+// The web-upload OTA path crashes the BL602 in the inbound WiFi RX burst, and
+// ota_http was never implemented for this chip. Here we PULL instead: open a
+// socket, GET the file, skip the response headers, then hand the live socket to
+// the (proven) http_rest_post_flash() writer. The device drives the read pace,
+// so there is no inbound burst to overrun the stack.
+int HAL_OTA_PullFromHTTP_BL602(const char *url)
+{
+	char host[128];
+	char path[192];
+	int port = 80;
+	const char *p = url;
+
+	if (!strncmp(p, "http://", 7)) p += 7;
+	else if (!strncmp(p, "https://", 8)) { printf("[OTA-HTTP] https not supported, use http://\r\n"); return -1; }
+
+	int i = 0;
+	while (*p && *p != ':' && *p != '/' && i < (int)sizeof(host) - 1) host[i++] = *p++;
+	host[i] = 0;
+	if (*p == ':') { p++; port = atoi(p); while (*p && *p != '/') p++; }
+	if (*p == '/') { strncpy(path, p, sizeof(path) - 1); path[sizeof(path) - 1] = 0; }
+	else strcpy(path, "/");
+
+	// parse dotted-quad host (DNS not available here; use an IP)
+	unsigned int oct[4]; const char *q = host; int oi = 0;
+	while (oi < 4) {
+		oct[oi++] = (unsigned int)atoi(q);
+		char *dot = strchr(q, '.');
+		if (!dot) break;
+		q = dot + 1;
+	}
+	if (oi != 4 || oct[0] > 255 || oct[1] > 255 || oct[2] > 255 || oct[3] > 255) {
+		printf("[OTA-HTTP] host '%s' must be an IP (DNS not supported) - use http://<ip>/...\r\n", host);
+		return -1;
+	}
+	struct sockaddr_in dest;
+	memset(&dest, 0, sizeof(dest));
+	dest.sin_family = AF_INET;
+	dest.sin_port = htons(port);
+	dest.sin_addr.s_addr = htonl((oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3]);
+	printf("[OTA-HTTP] GET %s from %s:%d\r\n", path, host, port);
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) { printf("[OTA-HTTP] socket fail\r\n"); return -1; }
+	if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) < 0) {
+		printf("[OTA-HTTP] connect fail\r\n"); lwip_close(fd); return -1;
+	}
+
+	char req[320];
+	int rl = snprintf(req, sizeof(req),
+		"GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: obk-bl602\r\nConnection: close\r\n\r\n", path, host);
+	if (send(fd, req, rl, 0) != rl) { printf("[OTA-HTTP] send fail\r\n"); lwip_close(fd); return -1; }
+
+	// read until end of response headers
+	char *buf = (char *)os_malloc(2048);
+	if (!buf) { lwip_close(fd); return -1; }
+	int total = 0, hdrend = -1, code = 0, contentLength = -1;
+	while (total < 2047) {
+		int n = recv(fd, buf + total, 2047 - total, 0);
+		if (n <= 0) break;
+		total += n; buf[total] = 0;
+		char *e = strstr(buf, "\r\n\r\n");
+		if (e) { hdrend = (int)((e + 4) - buf); break; }
+	}
+	if (hdrend < 0) { printf("[OTA-HTTP] no HTTP headers\r\n"); os_free(buf); lwip_close(fd); return -1; }
+	{ char *sp = strchr(buf, ' '); if (sp) code = atoi(sp + 1); }
+	for (char *h = buf; h < buf + hdrend - 15; h++) {
+		static const char *CL = "content-length:";
+		int k = 0;
+		while (k < 15 && (h[k] | 0x20) == CL[k]) k++;
+		if (k == 15) { contentLength = atoi(h + 15); break; }
+	}
+	if (code != 200) { printf("[OTA-HTTP] server returned HTTP %d\r\n", code); os_free(buf); lwip_close(fd); return -1; }
+	printf("[OTA-HTTP] HTTP 200, content-length %d, %d body bytes buffered\r\n", contentLength, total - hdrend);
+
+	// Hand the socket to the proven flash writer. bodystart = bytes already read
+	// past the headers; it recv()s the remainder from request->fd itself.
+	char replybuf[300];
+	http_request_t rq;
+	memset(&rq, 0, sizeof(rq));
+	rq.fd = fd;
+	rq.received = buf;
+	rq.receivedLenmax = 2048 - 2;
+	rq.bodystart = buf + hdrend;
+	rq.bodylen = total - hdrend;
+	rq.contentLength = contentLength;
+	rq.reply = replybuf;
+	rq.replylen = 0;
+	rq.replymaxlen = sizeof(replybuf) - 1;
+	rq.responseCode = HTTP_RESPONSE_OK;
+
+	int r = http_rest_post_flash(&rq, 0, 0);
+	os_free(buf);
+	lwip_close(fd);
+	if (r == 0) {
+		printf("[OTA-HTTP] SUCCESS - rebooting into new slot in 3s\r\n");
+		RESET_ScheduleModuleReset(3);
+	} else {
+		printf("[OTA-HTTP] FAILED (r=%d)\r\n", r);
+	}
+	return r;
 }
 
 int HAL_FlashRead(char*buffer, int readlen, int startaddr) {

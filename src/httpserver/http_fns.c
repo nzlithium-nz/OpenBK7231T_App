@@ -3578,7 +3578,10 @@ int http_fn_cfg_dgr(http_request_t* request) {
 #endif
 
 void OTA_RequestDownloadFromHTTP(const char* s) {
-#if PLATFORM_BEKEN
+#if PLATFORM_BL602 || PLATFORM_BL616
+	extern int HAL_OTA_PullFromHTTP_BL602(const char *url);
+	HAL_OTA_PullFromHTTP_BL602(s);
+#elif PLATFORM_BEKEN
 	otarequest(s);
 #elif PLATFORM_ECR6600
 	extern int http_client_download_file(const char* url);
