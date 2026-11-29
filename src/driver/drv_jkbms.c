@@ -407,18 +407,27 @@ void JK_UART_RunEverySecond(void){
 // live Modbus snapshot. The BLE peripheral (platforms/BL602/obk_ble.c) serves
 // this on the JK GATT (service FFE0 / char FFE1) so the app connects to the
 // dongle as if it were the BMS. Little-endian throughout. Returns 1 if g_valid.
+// Offsets below match the app's ACTUAL decoder (ble_service.dart _decodeCellInfo,
+// ESPHome-derived), JK02_24S layout = dataOffset 0 (the app defaults to 24S since
+// we don't answer 0x97 device-info). NOT the bms_protocol.dart constants.
+// Temps are raw = C*10 (app does /10, NO +2731 Kelvin offset here).
 int JK_BuildBleCellInfoFrame(unsigned char* f /* [300] */){
-    int i, sum, ncells;
-    uint32_t u; int32_t cur_ma; int16_t t;
+    int i, sum;
     uint16_t cellmv[MAX_CELLS];
-    int soc, chg, dsg; uint32_t remain_mah, pack_mv, cycles, alarms;
-    float tmos, tbat;
+    int soc, chg, dsg;
+    uint32_t remain_mah, full_mah, pack_mv, cycles;
+    int32_t cur_ma;
+    int16_t t1, t2, tm;   // raw = C*10
 
     if (g_valid){
         for (i=0;i<MAX_CELLS;i++) cellmv[i]=g_cellMv[i];
-        soc=g_soc; remain_mah=(uint32_t)(g_remainAh*1000.0f);
-        pack_mv=(uint32_t)(g_packV*1000.0f); cur_ma=(int32_t)(g_packA*1000.0f);
-        cycles=g_cycles; alarms=g_alarms; tmos=g_tMos; tbat=g_tB1;
+        soc=g_soc;
+        remain_mah=(uint32_t)(g_remainAh*1000.0f);
+        full_mah  =(uint32_t)(g_designAh*1000.0f);
+        pack_mv   =(uint32_t)(g_packV*1000.0f);
+        cur_ma    =(int32_t)(g_packA*1000.0f);
+        cycles=g_cycles;
+        t1=(int16_t)(g_tB1*10.0f); t2=(int16_t)(g_tB2*10.0f); tm=(int16_t)(g_tMos*10.0f);
         chg=g_chgMos; dsg=g_dsgMos;
     } else {
         // No live Modbus data yet (driver not started / BMS not wired): serve a
@@ -426,12 +435,9 @@ int JK_BuildBleCellInfoFrame(unsigned char* f /* [300] */){
         // app on its own. Real values replace this the moment g_valid is true.
         static const uint16_t demo[4] = { 3300, 3312, 3305, 3296 };
         for (i=0;i<MAX_CELLS;i++) cellmv[i] = (i<4) ? demo[i] : 0;
-        soc=57; remain_mah=171000; pack_mv=13213; cur_ma=2500;
-        cycles=42; alarms=0; tmos=21.5f; tbat=22.1f; chg=1; dsg=1;
+        soc=57; remain_mah=171000; full_mah=300000; pack_mv=13213; cur_ma=2500;
+        cycles=42; t1=221; t2=221; tm=215; chg=1; dsg=1;   // 22.1/22.1/21.5 C
     }
-
-    ncells=0; for (i=0;i<MAX_CELLS;i++) if (cellmv[i]) ncells++;
-    (void)ncells;
 
     memset(f, 0, 300);
     f[0]=0x55; f[1]=0xAA; f[2]=0xEB; f[3]=0x90; f[4]=0x02;   // SOF + type 0x02
@@ -439,25 +445,25 @@ int JK_BuildBleCellInfoFrame(unsigned char* f /* [300] */){
         f[6+i*2]   = (byte)(cellmv[i] & 0xFF);
         f[6+i*2+1] = (byte)((cellmv[i] >> 8) & 0xFF);
     }
-    f[103] = (byte)soc;                                      // SOC %
-    u=remain_mah;                                            // remaining mAh @104
-    f[104]=(byte)u; f[105]=(byte)(u>>8); f[106]=(byte)(u>>16); f[107]=(byte)(u>>24);
-    u=pack_mv;                                               // pack mV @118
-    f[118]=(byte)u; f[119]=(byte)(u>>8); f[120]=(byte)(u>>16); f[121]=(byte)(u>>24);
-    f[126]=(byte)cur_ma; f[127]=(byte)(cur_ma>>8);           // current mA @126 (+=charge)
+    f[118]=(byte)pack_mv; f[119]=(byte)(pack_mv>>8);         // pack mV @118 (u32le)
+    f[120]=(byte)(pack_mv>>16); f[121]=(byte)(pack_mv>>24);
+    f[126]=(byte)cur_ma; f[127]=(byte)(cur_ma>>8);           // current mA @126 (i32le)
     f[128]=(byte)(cur_ma>>16); f[129]=(byte)(cur_ma>>24);
-    u=cycles;                                               // cycles @132
-    f[132]=(byte)u; f[133]=(byte)(u>>8); f[134]=(byte)(u>>16); f[135]=(byte)(u>>24);
-    u=alarms;                                               // alarm flags @136
-    f[136]=(byte)u; f[137]=(byte)(u>>8); f[138]=(byte)(u>>16); f[139]=(byte)(u>>24);
-    t=(int16_t)(tmos*10.0f + 2731.0f);                      // MOS temp @144 (raw=C*10+2731)
-    f[144]=(byte)t; f[145]=(byte)(t>>8);
-    t=(int16_t)(tbat*10.0f + 2731.0f);                      // battery temp1 @146
-    f[146]=(byte)t; f[147]=(byte)(t>>8);
-    f[166]=(byte)(chg?1:0);                                 // charge MOS @166
-    f[167]=(byte)(dsg?1:0);                                 // discharge MOS @167
-    f[168]=0;                                               // balancing @168
-    sum=0; for(i=0;i<299;i++) sum += f[i];                  // checksum @299
+    f[130]=(byte)t1; f[131]=(byte)(t1>>8);                   // battery temp1 @130 (i16le /10)
+    f[132]=(byte)t2; f[133]=(byte)(t2>>8);                   // battery temp2 @132
+    f[134]=(byte)tm; f[135]=(byte)(tm>>8);                   // MOS temp @134
+    // errorBits @136-137 (big-endian) left 0 = no alarms
+    f[141]=(byte)soc;                                        // SOC @141
+    f[142]=(byte)remain_mah; f[143]=(byte)(remain_mah>>8);   // remaining mAh @142 (u32le)
+    f[144]=(byte)(remain_mah>>16); f[145]=(byte)(remain_mah>>24);
+    f[146]=(byte)full_mah; f[147]=(byte)(full_mah>>8);       // full cap mAh @146 (u32le)
+    f[148]=(byte)(full_mah>>16); f[149]=(byte)(full_mah>>24);
+    f[150]=(byte)cycles; f[151]=(byte)(cycles>>8);           // cycles @150 (u32le)
+    f[152]=(byte)(cycles>>16); f[153]=(byte)(cycles>>24);
+    f[166]=(byte)(chg?1:0);                                  // charge MOS @166
+    f[167]=(byte)(dsg?1:0);                                  // discharge MOS @167
+    // emergency countdown @186 left 0
+    sum=0; for(i=0;i<299;i++) sum += f[i];                   // checksum @299
     f[299]=(byte)(sum & 0xFF);
     return g_valid ? 1 : 0;
 }
