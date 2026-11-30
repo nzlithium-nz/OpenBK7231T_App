@@ -393,7 +393,10 @@ void JK_EnsureProvisioned(void){
     static const char CB[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";   // no I L O U
     const char *cur = CFG_GetMQTTPass();
     uint8_t rnd[10]; char code[11]; int i;
-    if (cur && cur[0]) return;                 // already provisioned - keep it
+    if (cur && cur[0]) {                        // already provisioned - keep it,
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "NZL provisioning code: %s", cur);  // but print EVERY boot
+        return;
+    }
     bl_rand_stream(rnd, sizeof(rnd));
     for (i = 0; i < 10; i++) code[i] = CB[rnd[i] & 31];
     code[10] = 0;
