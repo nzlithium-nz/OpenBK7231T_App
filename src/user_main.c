@@ -1294,6 +1294,17 @@ void Main_Init_AfterDelay_Unsafe(bool bStartAutoRunScripts) {
 
 	CMD_Init_Delayed();
 
+	// NZ Lithium gateway: ALWAYS auto-start the JKBMS driver at boot, so the
+	// /nzl/* HTTP endpoints, the BLE config backend and the NZLpass command are
+	// live on every unit without relying on a StartupCommand. A ROM flash wipes
+	// config (and serial RX is dead + there's no WiFi in the factory), so we must
+	// not depend on a persisted command to start it. DRV_StartDriver is idempotent.
+#ifndef OBK_DISABLE_ALL_DRIVERS
+#if ENABLE_DRIVER_JKBMS
+	DRV_StartDriver("JKBMS");
+#endif
+#endif
+
 	if (bStartAutoRunScripts) {
 		if (PIN_FindPinIndexForRole(IOR_IRRecv, -1) != -1 || PIN_FindPinIndexForRole(IOR_IRSend, -1) != -1
 			|| PIN_FindPinIndexForRole(IOR_IRRecv_nPup, -1) != -1) {
