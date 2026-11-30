@@ -57,6 +57,15 @@ static volatile bool s_notify_en = false;
 static char s_name[24] = "NzLfp-BMS";
 static uint8_t s_frame[JK_FRAME_LEN];
 
+/* NZ Lithium config service (A100) state - declared up here so the connect/
+   disconnect callbacks (defined above the service block) can reset them. */
+static volatile bool s_cfg_authed = false;
+static int  s_auth_fails  = 0;        /* global, until power-cycle */
+static bool s_auth_locked = false;
+static volatile bool s_stat_notify = false;
+static char s_stat_buf[200];
+static char s_stat_last[200];
+
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
 {
     s_notify_en = (value == BT_GATT_CCC_NOTIFY);
@@ -174,12 +183,8 @@ extern int  JK_BleBuildStatus(char *out, int cap, int authed);
 #define NZLCFG_FORG BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A104,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_NAME BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A105,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 
-static volatile bool s_cfg_authed = false;
-static int  s_auth_fails  = 0;        /* global, until power-cycle */
-static bool s_auth_locked = false;
-static volatile bool s_stat_notify = false;
-static char s_stat_buf[200];
-static char s_stat_last[200];
+/* config-service state (s_cfg_authed, s_auth_fails, s_auth_locked, s_stat_notify,
+   s_stat_buf, s_stat_last) is declared near the top of this file. */
 
 static ssize_t cfg_stat_read(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                              void *buf, u16_t len, u16_t offset)
