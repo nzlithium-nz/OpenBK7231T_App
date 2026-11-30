@@ -426,10 +426,51 @@ void JK_BleForgetWifi(void){
     HAL_DisconnectFromWifi();
 }
 
+extern void OBK_BLE_SetName(const char *name);
+
+static int jk_has_nzlfp(const char *s){
+    char low[48]; int i = 0;
+    for (; s[i] && i < (int)sizeof(low) - 1; i++){
+        char c = s[i]; if (c >= 'A' && c <= 'Z') c += 32; low[i] = c;
+    }
+    low[i] = 0;
+    return strstr(low, "nzlfp") != NULL;
+}
+
+// Effective BLE/app name - ALWAYS carries the NzLfp prefix so the app always
+// finds it (its scan filters on 'nzlfp'). Default is unique per dongle: NzLfp-<MAC4>.
+static void jk_effective_name(char *out, int cap){
+    const char *nm = CFG_GetShortDeviceName();
+    if (nm && nm[0] && jk_has_nzlfp(nm)){
+        snprintf(out, cap, "%s", nm);                 // already prefixed - keep as-is
+    } else if (nm && nm[0] && strncmp(nm, "obl", 3) != 0 && strncmp(nm, "bl602", 5) != 0){
+        snprintf(out, cap, "NzLfp %s", nm);           // custom name -> prepend prefix
+    } else {
+        char mac[32], hex[16]; int k = 0; const char *p;
+        HAL_GetMACStr(mac);                            // OBK default -> NzLfp-<last4 MAC>
+        for (p = mac; *p && k < 12; p++){
+            char c = *p;
+            if (c == ':') continue;
+            if (c >= 'a' && c <= 'z') c -= 32;
+            hex[k++] = c;
+        }
+        hex[k] = 0;
+        snprintf(out, cap, "NzLfp-%s", (k >= 4) ? hex + k - 4 : hex);
+    }
+}
+
+// Apply the stored/default name to the BLE advertisement (boot + after a rename).
+void JK_ApplyBleName(void){
+    char eff[40];
+    jk_effective_name(eff, sizeof(eff));
+    OBK_BLE_SetName(eff);
+}
+
 void JK_BleSetNameJson(const char* json){
     char name[40];
-    if (jk_json_str(json, "name", name, sizeof(name)) > 0)
-        CFG_SetShortDeviceName(name);
+    if (jk_json_str(json, "name", name, sizeof(name)) <= 0) return;
+    CFG_SetShortDeviceName(name);   // persist the raw customer name
+    JK_ApplyBleName();              // re-derive + apply the NzLfp-prefixed BLE name, live
 }
 
 int JK_BleBuildStatus(char* out, int cap, int authed){
@@ -517,6 +558,7 @@ void JK_UART_Init(void){
     HTTP_RegisterCallback("/nzl/id",     HTTP_GET, JK_HttpId,     0); // app: identity/status JSON
     HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)
     HTTP_RegisterCallback("/wifi",       HTTP_GET, JK_HttpWifiPage, 0); // branded WiFi setup page
+    JK_ApplyBleName();   // force the NzLfp-prefixed BLE name (unique default per dongle)
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 

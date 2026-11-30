@@ -65,6 +65,7 @@ static bool s_auth_locked = false;
 static volatile bool s_stat_notify = false;
 static char s_stat_buf[200];
 static char s_stat_last[200];
+static volatile bool s_ble_ready = false;
 
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
 {
@@ -137,6 +138,21 @@ static void nzl_adv_start(void)
 {
     int err = bt_le_adv_start(BT_LE_ADV_CONN_NAME, nzl_ad, ARRAY_SIZE(nzl_ad), NULL, 0);
     printf("[NZLBLE] advertising as '%s' svc FFE0 (start err %d)\r\n", s_name, err);
+}
+
+/* Live-update the advertised BLE name (drv_jkbms enforces the NzLfp prefix before
+   calling this, so a rename can never hide the dongle from the app). */
+void OBK_BLE_SetName(const char *name)
+{
+    if (!name || !name[0] || !s_ble_ready) return;
+    strncpy(s_name, name, sizeof(s_name) - 1);
+    s_name[sizeof(s_name) - 1] = 0;
+    bt_set_name(s_name);
+    if (!s_conn) {                 /* re-advertise so the new name shows immediately */
+        bt_le_adv_stop();
+        nzl_adv_start();
+    }
+    printf("[NZLBLE] name set to '%s'\r\n", s_name);
 }
 
 static void nzl_connected(struct bt_conn *conn, u8_t err)
@@ -303,6 +319,7 @@ static void nzl_bt_ready(int err)
     err = bt_gatt_service_register(&cfg_svc);
     printf("[NZLCFG] config service register %s\r\n", err ? "FAIL" : "ok");
     xTaskCreate(cfg_status_task, "nzlcfg", 1024, NULL, 10, NULL);
+    s_ble_ready = true;
     nzl_adv_start();
 }
 
