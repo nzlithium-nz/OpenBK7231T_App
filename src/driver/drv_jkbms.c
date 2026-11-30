@@ -352,6 +352,154 @@ static int JK_HttpWifiSave(http_request_t* request){
     return 0;
 }
 
+// ===================================================================
+// NZ Lithium BLE CONFIG service backend. Called from platforms/BL602/
+// obk_ble.c (which can't include OpenBeken headers), so the logic that
+// needs CFG_/HAL_/Main_ lives here. The per-device provisioning password
+// is persisted in the unused-on-this-product MQTT-password config slot
+// (persisted across reboot, and NOT exposed over HTTP).
+// See dongle_ble_provisioning_contract_for_app.md.
+// ===================================================================
+extern void Main_ConnectToWiFiNow(void);
+extern int  Main_HasWiFiConnected(void);
+
+// Normalize a provisioning code: uppercase, drop spaces/dashes (Crockford-ish).
+static void jk_normalize(char* d, const char* s, int cap){
+    int n = 0;
+    for (; *s && n < cap-1; s++){
+        char c = *s;
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) d[n++] = c;
+    }
+    d[n] = 0;
+}
+
+// Validate an app-supplied code against the stored per-device code.
+int JK_BleCheckPass(const char* pw){
+    const char* stored = CFG_GetMQTTPass();
+    char a[40], b[40];
+    if (!stored || !stored[0]) return 0;      // not provisioned -> deny all
+    jk_normalize(a, pw, sizeof(a));
+    jk_normalize(b, stored, sizeof(b));
+    return (a[0] && strcmp(a, b) == 0) ? 1 : 0;
+}
+
+// Extract a string "key":"value" from a small flat JSON object.
+static int jk_json_str(const char* json, const char* key, char* out, int cap){
+    char pat[24];
+    const char* p;
+    int n;
+    out[0] = 0;
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p && *p != ':') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return 0;
+    p++;
+    n = 0;
+    while (*p && *p != '"' && n < cap-1){
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = *p++;
+    }
+    out[n] = 0;
+    return n;
+}
+
+void JK_BleApplyWifiJson(const char* json){
+    char ssid[48], pass[72];
+    if (!jk_json_str(json, "ssid", ssid, sizeof(ssid))) return;
+    jk_json_str(json, "password", pass, sizeof(pass));
+    CFG_SetWiFiSSID(ssid);
+    CFG_SetWiFiPass(pass);
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: BLE set wifi '%s', connecting", ssid);
+    Main_ConnectToWiFiNow();   // live connect - no reboot, BLE link stays up
+}
+
+void JK_BleForgetWifi(void){
+    CFG_SetWiFiSSID("");
+    CFG_SetWiFiPass("");
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: BLE forget wifi");
+    HAL_DisconnectFromWifi();
+}
+
+void JK_BleSetNameJson(const char* json){
+    char name[40];
+    if (jk_json_str(json, "name", name, sizeof(name)) > 0)
+        CFG_SetShortDeviceName(name);
+}
+
+int JK_BleBuildStatus(char* out, int cap, int authed){
+    char mac[32];
+    int ap, conn, r;
+    HAL_GetMACStr(mac);
+    ap   = Main_IsOpenAccessPointMode();
+    conn = Main_HasWiFiConnected();
+    r = snprintf(out, cap,
+        "{\"mac\":\"%s\",\"name\":\"%s\",\"fw\":\"1.0\",\"mode\":\"%s\","
+        "\"sta_ip\":\"%s\",\"rssi\":%i,\"bms\":%s,\"authed\":%s}",
+        mac, CFG_GetShortDeviceName(),
+        ap ? "ap" : (conn ? "sta" : "none"),
+        (conn && !ap) ? HAL_GetMyIPString() : "",
+        HAL_GetWifiStrength(),
+        g_valid ? "true" : "false",
+        authed ? "true" : "false");
+    if (r < 0) return 0;
+    if (r >= cap) r = cap - 1;   // snprintf returns would-be length; clamp to written
+    return r;
+}
+
+// NZLpass <code> - production tool writes the per-device BLE provisioning code.
+static commandResult_t CMD_NZLpass(const void* context, const char* cmd, const char* args, int cmdFlags){
+    Tokenizer_TokenizeString(args, 0);
+    if (Tokenizer_GetArgsCount() < 1) return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+    CFG_SetMQTTPass(Tokenizer_GetArg(0));
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: BLE provisioning code set (%i chars)",
+                (int)strlen(Tokenizer_GetArg(0)));
+    return CMD_RES_OK;
+}
+
+int JK_BuildBleCellInfoFrame(unsigned char* f);   /* defined below */
+
+// GET /nzl/frame - the exact BLE JK02 cell-info frame as 600-char lowercase hex
+// (text/plain). The app (jk_frame_decoder.dart) runs the SAME decoder it uses over
+// BLE, so this is byte-for-byte the BLE frame. EMPTY body when there's no live
+// data (never fabricated - JK_BuildBleCellInfoFrame returns 0).
+static int JK_HttpFrame(http_request_t* request){
+    static const char HEXD[] = "0123456789abcdef";
+    unsigned char frame[300];
+    char hex[61];
+    int i, j;
+    http_setup(request, httpMimeTypeText);
+    if (!JK_BuildBleCellInfoFrame(frame)) return 0;   // no live data -> empty body
+    for (i = 0; i < 300; i += 30){
+        for (j = 0; j < 30 && i + j < 300; j++){
+            hex[j*2]   = HEXD[(frame[i+j] >> 4) & 0xF];
+            hex[j*2+1] = HEXD[frame[i+j] & 0xF];
+        }
+        hex[j*2] = 0;
+        poststr(request, hex);
+    }
+    return 0;
+}
+
+// GET /nzl/id - identity/status JSON (mirrors the BLE Status characteristic).
+static int JK_HttpId(http_request_t* request){
+    char mac[32]; HAL_GetMACStr(mac);
+    int ap = Main_IsOpenAccessPointMode();
+    http_setup(request, httpMimeTypeJson);
+    hprintf255(request, "{\"name\":\"%s\",\"serial\":\"%s\",\"fw\":\"1.0\",",
+               CFG_GetShortDeviceName(), mac);
+    hprintf255(request, "\"mode\":\"%s\",\"sta_ip\":\"%s\",\"ap_ip\":\"192.168.4.1\",",
+               ap ? "ap" : "sta", ap ? "" : HAL_GetMyIPString());
+    hprintf255(request, "\"rssi\":%i,\"bms\":%s,\"mac\":\"%s\"}",
+               HAL_GetWifiStrength(), g_valid ? "true" : "false", mac);
+    return 0;
+}
+
 void JK_UART_Init(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
@@ -359,11 +507,14 @@ void JK_UART_Init(void){
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
     CMD_RegisterCommand("JKwifi", CMD_JKwifi, NULL);         // ap / lan mode switch
+    CMD_RegisterCommand("NZLpass", CMD_NZLpass, NULL);       // set per-device BLE provisioning code
     // NOTE: /api/ is reserved by OpenBeken's REST interface (registered at boot,
     // prefix-matched first), so our endpoints live under /nzl/ instead. The app
     // (gateway_service.dart) is pointed at these same paths.
     HTTP_RegisterCallback("/nzl/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
     HTTP_RegisterCallback("/nzl/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
+    HTTP_RegisterCallback("/nzl/frame",  HTTP_GET, JK_HttpFrame,  0); // app: live JK frame (hex)
+    HTTP_RegisterCallback("/nzl/id",     HTTP_GET, JK_HttpId,     0); // app: identity/status JSON
     HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)
     HTTP_RegisterCallback("/wifi",       HTTP_GET, JK_HttpWifiPage, 0); // branded WiFi setup page
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
@@ -430,13 +581,14 @@ int JK_BuildBleCellInfoFrame(unsigned char* f /* [300] */){
         t1=(int16_t)(g_tB1*10.0f); t2=(int16_t)(g_tB2*10.0f); tm=(int16_t)(g_tMos*10.0f);
         chg=g_chgMos; dsg=g_dsgMos;
     } else {
-        // No live Modbus data yet (driver not started / BMS not wired): serve a
-        // recognizable TEST pattern so the BLE GATT clone can be proven from the
-        // app on its own. Real values replace this the moment g_valid is true.
-        static const uint16_t demo[4] = { 3300, 3312, 3305, 3296 };
-        for (i=0;i<MAX_CELLS;i++) cellmv[i] = (i<4) ? demo[i] : 0;
-        soc=57; remain_mah=171000; full_mah=300000; pack_mv=13213; cur_ma=2500;
-        cycles=42; t1=221; t2=221; tm=215; chg=1; dsg=1;   // 22.1/22.1/21.5 C
+        // No live Modbus data (BMS not wired, or not answering yet). DO NOT
+        // fabricate anything - fake telemetry on a customer unit is dangerous.
+        // Emit an all-zero frame (the app rejects it: empty cells fail its
+        // 2.0-4.5V sanity check) and return 0 so callers skip sending entirely.
+        memset(f, 0, 300);
+        f[0]=0x55; f[1]=0xAA; f[2]=0xEB; f[3]=0x90; f[4]=0x02;   // SOF + type 0x02
+        { int s=0, k; for (k=0;k<299;k++) s += f[k]; f[299]=(byte)(s & 0xFF); }
+        return 0;
     }
 
     memset(f, 0, 300);

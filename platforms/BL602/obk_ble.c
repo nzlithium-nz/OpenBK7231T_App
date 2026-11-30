@@ -73,8 +73,13 @@ static int nzl_on_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     if (len >= 5 && b[0]==0xAA && b[1]==0x55 && b[2]==0x90 && b[3]==0xEB) {
         uint8_t cmd = b[4];
         if (cmd == 0x96) {                 /* cell info -> 300-byte JK02 frame */
-            JK_BuildBleCellInfoFrame(s_frame);
-            nzl_send_frame(s_frame, JK_FRAME_LEN);
+            /* Only send when there is LIVE pack data. No live data -> send
+               nothing (never fabricate); the app just shows no/stale reading. */
+            if (JK_BuildBleCellInfoFrame(s_frame)) {
+                nzl_send_frame(s_frame, JK_FRAME_LEN);
+            } else {
+                printf("[NZLBLE] 0x96 but no live BMS data - not sending\r\n");
+            }
         } else {
             /* 0x97 device info + MOS writes (0x1D/0x1E/0x6B): Phase 3b */
             printf("[NZLBLE] cmd 0x%02x (unhandled yet)\r\n", cmd);
@@ -129,6 +134,9 @@ static void nzl_connected(struct bt_conn *conn, u8_t err)
 {
     if (err) { printf("[NZLBLE] connect failed (0x%02x)\r\n", err); return; }
     s_conn = conn;
+    s_cfg_authed = false;          /* re-auth required per connection */
+    s_stat_notify = false;
+    s_stat_last[0] = 0;
     printf("[NZLBLE] CONNECTED\r\n");
 }
 
@@ -137,6 +145,8 @@ static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
     printf("[NZLBLE] DISCONNECTED (0x%02x)\r\n", reason);
     s_conn = NULL;
     s_notify_en = false;
+    s_cfg_authed = false;
+    s_stat_notify = false;
     nzl_adv_start();
 }
 
@@ -144,6 +154,138 @@ static struct bt_conn_cb nzl_conn_cb = {
     .connected = nzl_connected,
     .disconnected = nzl_disconnected,
 };
+
+/* ===================================================================
+ * NZ Lithium BLE CONFIG service (A100): set WiFi / forget / status over
+ * BLE, gated by the per-device provisioning password (A101 auth char).
+ * Config logic lives in drv_jkbms.c (externs below); this is GATT plumbing.
+ * See dongle_ble_provisioning_contract_for_app.md.
+ * =================================================================== */
+extern int  JK_BleCheckPass(const char *pw);
+extern void JK_BleApplyWifiJson(const char *json);
+extern void JK_BleForgetWifi(void);
+extern void JK_BleSetNameJson(const char *json);
+extern int  JK_BleBuildStatus(char *out, int cap, int authed);
+
+#define NZLCFG_SVC  BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A100,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_AUTH BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A101,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_STAT BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A102,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_SETW BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A103,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_FORG BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A104,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_NAME BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A105,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+
+static volatile bool s_cfg_authed = false;
+static int  s_auth_fails  = 0;        /* global, until power-cycle */
+static bool s_auth_locked = false;
+static volatile bool s_stat_notify = false;
+static char s_stat_buf[200];
+static char s_stat_last[200];
+
+static ssize_t cfg_stat_read(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                             void *buf, u16_t len, u16_t offset)
+{
+    int n = JK_BleBuildStatus(s_stat_buf, sizeof(s_stat_buf), s_cfg_authed);
+    if (n < 0) n = 0;
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, s_stat_buf, n);
+}
+
+static void cfg_stat_ccc(const struct bt_gatt_attr *attr, u16_t value)
+{
+    s_stat_notify = (value == BT_GATT_CCC_NOTIFY);
+}
+
+/* A101: app writes the per-device provisioning code to unlock config. */
+static int cfg_auth_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                          const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    char pw[40];
+    int n = (len < (u16_t)(sizeof(pw) - 1)) ? len : (int)sizeof(pw) - 1;
+    if (s_auth_locked) { printf("[NZLCFG] auth locked\r\n"); return len; }
+    memcpy(pw, buf, n); pw[n] = 0;
+    if (JK_BleCheckPass(pw)) {
+        s_cfg_authed = true; s_auth_fails = 0;
+        printf("[NZLCFG] auth OK\r\n");
+    } else {
+        s_auth_fails++;
+        printf("[NZLCFG] auth FAIL %d/5\r\n", s_auth_fails);
+        if (s_auth_fails >= 5) { s_auth_locked = true; printf("[NZLCFG] LOCKED (power-cycle)\r\n"); }
+    }
+    return len;
+}
+
+/* A103: set WiFi - JSON {"ssid":"..","password":".."} (auth required). */
+static int cfg_setw_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                          const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    char j[176];
+    int n;
+    if (!s_cfg_authed) { printf("[NZLCFG] setwifi: not authed\r\n"); return len; }
+    n = (len < (u16_t)(sizeof(j) - 1)) ? len : (int)sizeof(j) - 1;
+    memcpy(j, buf, n); j[n] = 0;
+    printf("[NZLCFG] setwifi\r\n");
+    JK_BleApplyWifiJson(j);
+    return len;
+}
+
+/* A104: forget WiFi (auth required). */
+static int cfg_forg_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                          const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    if (!s_cfg_authed) { return len; }
+    printf("[NZLCFG] forget wifi\r\n");
+    JK_BleForgetWifi();
+    return len;
+}
+
+/* A105: set name - JSON {"name":".."} (auth required). */
+static int cfg_name_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                          const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    char j[72];
+    int n;
+    if (!s_cfg_authed) { return len; }
+    n = (len < (u16_t)(sizeof(j) - 1)) ? len : (int)sizeof(j) - 1;
+    memcpy(j, buf, n); j[n] = 0;
+    JK_BleSetNameJson(j);
+    return len;
+}
+
+static struct bt_gatt_attr cfg_attrs[] = {
+    BT_GATT_PRIMARY_SERVICE(NZLCFG_SVC),
+    BT_GATT_CHARACTERISTIC(NZLCFG_AUTH, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                           BT_GATT_PERM_WRITE, NULL, cfg_auth_write, NULL),
+    BT_GATT_CHARACTERISTIC(NZLCFG_STAT, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+                           BT_GATT_PERM_READ, cfg_stat_read, NULL, NULL),
+    BT_GATT_CCC(cfg_stat_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CHARACTERISTIC(NZLCFG_SETW, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                           BT_GATT_PERM_WRITE, NULL, cfg_setw_write, NULL),
+    BT_GATT_CHARACTERISTIC(NZLCFG_FORG, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                           BT_GATT_PERM_WRITE, NULL, cfg_forg_write, NULL),
+    BT_GATT_CHARACTERISTIC(NZLCFG_NAME, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                           BT_GATT_PERM_WRITE, NULL, cfg_name_write, NULL),
+};
+static struct bt_gatt_service cfg_svc = BT_GATT_SERVICE(cfg_attrs);
+/* Status char declaration attr for notify: PRIMARY[0] AUTH[1,2] STAT[3,4] CCC[5]..
+   Notify on the declaration index [3] (Zephyr resolves decl->value; matches the
+   validated JK-clone notify on nzl_attrs[1]). */
+#define CFG_STAT_ATTR (&cfg_attrs[3])
+
+/* 1 Hz: push Status notify when it changes (e.g. sta_ip appears after join). */
+static void cfg_status_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        if (s_conn && s_stat_notify) {
+            int n = JK_BleBuildStatus(s_stat_buf, sizeof(s_stat_buf), s_cfg_authed);
+            if (n > 0 && strcmp(s_stat_buf, s_stat_last) != 0) {
+                strncpy(s_stat_last, s_stat_buf, sizeof(s_stat_last) - 1);
+                s_stat_last[sizeof(s_stat_last) - 1] = 0;
+                bt_gatt_notify(s_conn, CFG_STAT_ATTR, s_stat_buf, n);
+            }
+        }
+    }
+}
 
 static void nzl_bt_ready(int err)
 {
@@ -153,6 +295,9 @@ static void nzl_bt_ready(int err)
     bt_conn_cb_register(&nzl_conn_cb);
     err = bt_gatt_service_register(&nzl_svc);
     printf("[NZLBLE] gatt service register %s\r\n", err ? "FAIL" : "ok");
+    err = bt_gatt_service_register(&cfg_svc);
+    printf("[NZLCFG] config service register %s\r\n", err ? "FAIL" : "ok");
+    xTaskCreate(cfg_status_task, "nzlcfg", 1024, NULL, 10, NULL);
     nzl_adv_start();
 }
 
