@@ -191,6 +191,7 @@ extern void JK_BleApplyWifiJson(const char *json);
 extern void JK_BleForgetWifi(void);
 extern void JK_BleSetNameJson(const char *json);
 extern int  JK_BleBuildStatus(char *out, int cap, int authed);
+extern void JK_EnsureProvisioned(void);
 
 #define NZLCFG_SVC  BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A100,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_AUTH BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A101,0x1212,0xEFDE,0x1523,0x785FEABCD123))
@@ -312,6 +313,7 @@ static void nzl_bt_ready(int err)
 {
     if (err) { printf("[NZLBLE] bt_enable err %d\r\n", err); return; }
     printf("[NZLBLE] host ready\r\n");
+    JK_EnsureProvisioned();     /* first boot after a flash: make + print a login code */
     bt_set_name(s_name);
     bt_conn_cb_register(&nzl_conn_cb);
     err = bt_gatt_service_register(&nzl_svc);
