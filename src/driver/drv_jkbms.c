@@ -393,7 +393,12 @@ void JK_EnsureProvisioned(void){
     static const char CB[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";   // no I L O U
     const char *cur = CFG_GetMQTTPass();
     uint8_t rnd[10]; char code[11]; int i;
-    if (cur && cur[0]) {                        // already provisioned - keep it,
+    // Treat OpenBeken's default mqtt_pass ("qqqqqqqqqq", set by CFG_SetDefaultConfig
+    // after a config wipe / ROM flash) as UNPROVISIONED. It is non-empty, so without
+    // this check it would block self-generation and every unit would ship with the
+    // same known placeholder code. A real generated code is 10 UPPERCASE Crockford
+    // chars, so it can never equal the lowercase default -> safe sentinel.
+    if (cur && cur[0] && strcmp(cur, "qqqqqqqqqq") != 0) {   // already provisioned - keep it,
         ADDLOG_INFO(LOG_FEATURE_GENERAL, "NZL provisioning code: %s", cur);  // but print EVERY boot
         return;
     }
