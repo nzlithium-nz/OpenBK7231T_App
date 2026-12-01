@@ -38,6 +38,31 @@ static char g_gwStr[16] = "unknown";
 static char g_maskStr[16] = "unknown";
 static char g_dnsStr[16] = "unknown";
 
+#if PLATFORM_BL602 && !PLATFORM_BL_NEW
+// Blocking Wi-Fi AP scan for the BLE provisioning path (A106 ScanWiFi). Uses the
+// same wifi_mgmr_all_ap_scan() the OBK web "scan networks" page uses on BL602.
+// Returns a simple {ssid,rssi} list so the BLE layer never touches wifi_mgmr
+// types. Keep nzl_ap_t identical to the copy in platforms/BL602/obk_ble.c.
+typedef struct { char ssid[33]; int rssi; } nzl_ap_t;
+int NZL_WifiScan(nzl_ap_t *out, int maxn){
+    wifi_mgmr_ap_item_t *ap = NULL;
+    uint32_t num = 0, i;
+    int c = 0, k;
+    if (!out || maxn <= 0) return 0;
+    wifi_mgmr_all_ap_scan(&ap, &num);
+    for (i = 0; i < num && c < maxn; i++){
+        k = 0;
+        while (k < 32 && ap[i].ssid[k]) { out[c].ssid[k] = ap[i].ssid[k]; k++; }
+        out[c].ssid[k] = 0;
+        if (out[c].ssid[0] == 0) continue;      // skip hidden / blank SSIDs
+        out[c].rssi = (int)ap[i].rssi;
+        c++;
+    }
+    if (ap) vPortFree(ap);
+    return c;
+}
+#endif
+
 static int g_bAccessPointMode = 0;
 static void (*g_wifiStatusCallback)(int code);
 

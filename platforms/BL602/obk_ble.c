@@ -43,6 +43,11 @@
 /* Build the 300-byte JK02 cell-info frame from the live Modbus snapshot. */
 extern int JK_BuildBleCellInfoFrame(unsigned char *f /* [300] */);
 
+/* Wi-Fi AP scan for A106 - implemented in src/hal/bl602/hal_wifi_bl602.c.
+   Keep nzl_ap_t byte-identical to the copy there. */
+typedef struct { char ssid[33]; int rssi; } nzl_ap_t;
+extern int NZL_WifiScan(nzl_ap_t *out, int maxn);
+
 /* JK BMS GATT: 16-bit service FFE0, characteristic FFE1 (notify + write). */
 #define JK_SVC  BT_UUID_DECLARE_16(0xFFE0)
 #define JK_CHR  BT_UUID_DECLARE_16(0xFFE1)
@@ -68,6 +73,8 @@ static volatile bool s_stat_notify = false;
 static char s_stat_buf[200];
 static char s_stat_last[200];
 static volatile bool s_ble_ready = false;
+static volatile bool s_scan_req = false;      /* A106: a scan was requested */
+static volatile bool s_scan_notify = false;   /* A106: app subscribed to results */
 
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
 {
@@ -177,6 +184,8 @@ static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
     s_stream = false;
     s_cfg_authed = false;
     s_stat_notify = false;
+    s_scan_req = false;
+    s_scan_notify = false;
     nzl_adv_start();
 }
 
@@ -204,6 +213,7 @@ extern void JK_EnsureProvisioned(void);
 #define NZLCFG_SETW BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A103,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_FORG BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A104,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_NAME BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A105,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_SCAN BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A106,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 
 /* config-service state (s_cfg_authed, s_auth_fails, s_auth_locked, s_stat_notify,
    s_stat_buf, s_stat_last) is declared near the top of this file. */
@@ -277,6 +287,22 @@ static int cfg_name_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     return len;
 }
 
+/* A106: write any byte -> trigger a Wi-Fi scan. Results stream back as notifies
+   on this same characteristic (the blocking scan runs in cfg_scan_task, NOT in
+   this callback). No auth required - it only lists nearby SSIDs for the setup UI. */
+static int cfg_scan_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                          const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    (void)conn; (void)attr; (void)buf; (void)offset; (void)flags;
+    s_scan_req = true;
+    return len;
+}
+static void cfg_scan_ccc(const struct bt_gatt_attr *attr, u16_t value)
+{
+    (void)attr;
+    s_scan_notify = (value == BT_GATT_CCC_NOTIFY);
+}
+
 static struct bt_gatt_attr cfg_attrs[] = {
     BT_GATT_PRIMARY_SERVICE(NZLCFG_SVC),
     BT_GATT_CHARACTERISTIC(NZLCFG_AUTH, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
@@ -290,12 +316,18 @@ static struct bt_gatt_attr cfg_attrs[] = {
                            BT_GATT_PERM_WRITE, NULL, cfg_forg_write, NULL),
     BT_GATT_CHARACTERISTIC(NZLCFG_NAME, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
                            BT_GATT_PERM_WRITE, NULL, cfg_name_write, NULL),
+    BT_GATT_CHARACTERISTIC(NZLCFG_SCAN, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP | BT_GATT_CHRC_NOTIFY,
+                           BT_GATT_PERM_WRITE | BT_GATT_PERM_READ, NULL, cfg_scan_write, NULL),
+    BT_GATT_CCC(cfg_scan_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 };
 static struct bt_gatt_service cfg_svc = BT_GATT_SERVICE(cfg_attrs);
 /* Status char declaration attr for notify: PRIMARY[0] AUTH[1,2] STAT[3,4] CCC[5]..
    Notify on the declaration index [3] (Zephyr resolves decl->value; matches the
    validated JK-clone notify on nzl_attrs[1]). */
 #define CFG_STAT_ATTR (&cfg_attrs[3])
+/* SCAN char declaration index: ...NAME[10,11] SCAN[12,13] CCC[14]. Notify on the
+   declaration index [12] (same decl->value pattern as CFG_STAT_ATTR). */
+#define CFG_SCAN_ATTR (&cfg_attrs[12])
 
 /* ~4 Hz: stream the live JK cell-info frame (FFE1) and push a Status notify when
    it changes (e.g. sta_ip appears after join). The frame rate is what the app
@@ -325,6 +357,35 @@ static void cfg_status_task(void *arg)
     }
 }
 
+/* A106 scan worker: when the app writes A106 (s_scan_req), run the blocking
+   Wi-Fi scan here (off the BLE callback) and stream each network back as a
+   notify: {"ssid":"..","rssi":-45} per AP, then {"end":1}. No scan is run
+   unless the app has subscribed to A106 notifications. */
+static nzl_ap_t s_scan_list[24];
+static void cfg_scan_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(150 / portTICK_PERIOD_MS);
+        if (!(s_conn && s_scan_notify && s_scan_req)) continue;
+        s_scan_req = false;
+        int n = NZL_WifiScan(s_scan_list, (int)ARRAY_SIZE(s_scan_list));
+        int i;
+        for (i = 0; i < n; i++) {
+            char line[80];
+            int ln = snprintf(line, sizeof(line), "{\"ssid\":\"%s\",\"rssi\":%d}",
+                              s_scan_list[i].ssid, s_scan_list[i].rssi);
+            if (!(s_conn && s_scan_notify)) break;
+            bt_gatt_notify(s_conn, CFG_SCAN_ATTR, line, ln);
+            vTaskDelay(25 / portTICK_PERIOD_MS);   /* pace so the app keeps up */
+        }
+        if (s_conn && s_scan_notify) {
+            static const char endm[] = "{\"end\":1}";
+            bt_gatt_notify(s_conn, CFG_SCAN_ATTR, endm, sizeof(endm) - 1);
+        }
+    }
+}
+
 static void nzl_bt_ready(int err)
 {
     if (err) { printf("[NZLBLE] bt_enable err %d\r\n", err); return; }
@@ -337,6 +398,7 @@ static void nzl_bt_ready(int err)
     err = bt_gatt_service_register(&cfg_svc);
     printf("[NZLCFG] config service register %s\r\n", err ? "FAIL" : "ok");
     xTaskCreate(cfg_status_task, "nzlcfg", 1024, NULL, 10, NULL);
+    xTaskCreate(cfg_scan_task, "nzlscan", 2048, NULL, 9, NULL);   /* A106 Wi-Fi scan */
     s_ble_ready = true;
     nzl_adv_start();
 }
