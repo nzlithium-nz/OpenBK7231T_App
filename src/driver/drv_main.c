@@ -591,7 +591,7 @@ static driver_t g_drivers[] = {
 	JK_UART_Init,                            // Init
 	JK_UART_RunEverySecond,                  // onEverySecond
 	JK_AppendInformationToHTTPIndexPage,     // appendInformationToHTTPIndexPage
-	NULL,                                    // runQuickTick
+	JK_RunQuickTick,                         // runQuickTick (~5Hz Modbus poll)
 	NULL,                                    // stopFunction
 	NULL,                                    // onChannelChanged
 	NULL,                                    // onHassDiscovery

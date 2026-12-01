@@ -587,7 +587,9 @@ void JK_UART_Init(void){
     ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS started on BK_UART_2 (P0 tx / P1 rx) @ %i", g_baud);
 }
 
-void JK_UART_RunEverySecond(void){
+// Read + parse whatever reply is waiting; update the live snapshot + stats.
+// No OS/delay calls - safe to run from the quick tick.
+static void JK_PollRead(void){
     g_polls++;
 
     // snapshot what arrived since the last request, before touching the buffer
@@ -614,9 +616,32 @@ void JK_UART_RunEverySecond(void){
         int left = UART_GetDataSizeEx(JK_UART_PORT);
         if (left > 0) UART_ConsumeBytesEx(JK_UART_PORT, left);
     }
+}
 
+// Re-init the UART (defensive) and send a fresh Modbus request. No OS/delay.
+static void JK_PollSend(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     jk_send_request();
+}
+
+// The quick tick fires ~every 25ms (QUICK_TMR_DURATION). We run a ~5Hz
+// request/response cycle: send at tick 1, read the reply ~75ms later (tick 4,
+// the ~199-byte Modbus answer is well in by then), idle to ~200ms, repeat. This
+// keeps the live snapshot fresh to ~200ms instead of up to ~2s (the old 1Hz
+// poll that also parsed the reply on the NEXT second). That ~2s staleness - not
+// the BLE/WiFi transport - was why current lagged ~10s and read 0A.
+void JK_RunQuickTick(void){
+    static int tick = 0;
+    tick++;
+    switch (tick) {
+        case 1: JK_PollSend(); break;   // send request
+        case 4: JK_PollRead(); break;   // ~75ms later: parse the reply (same cycle)
+        case 8: tick = 0;     break;    // ~200ms cycle -> ~5Hz
+    }
+}
+
+// Polling now runs from JK_RunQuickTick (~5Hz). Kept for the driver framework.
+void JK_UART_RunEverySecond(void){
 }
 
 // ---- BLE clone frame (Phase 3) -----------------------------------------

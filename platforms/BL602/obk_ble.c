@@ -297,12 +297,15 @@ static struct bt_gatt_service cfg_svc = BT_GATT_SERVICE(cfg_attrs);
    validated JK-clone notify on nzl_attrs[1]). */
 #define CFG_STAT_ATTR (&cfg_attrs[3])
 
-/* 1 Hz: push Status notify when it changes (e.g. sta_ip appears after join). */
+/* ~4 Hz: stream the live JK cell-info frame (FFE1) and push a Status notify when
+   it changes (e.g. sta_ip appears after join). The frame rate is what the app
+   sees as the live-data refresh; paired with the ~5Hz Modbus poll it gives
+   near-real-time current (was ~1Hz here + ~1Hz reply-on-request = ~2-3s lag). */
 static void cfg_status_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        vTaskDelay(250 / portTICK_PERIOD_MS);   /* ~4Hz: stream live frame + status */
         if (s_conn && s_stat_notify) {
             int n = JK_BleBuildStatus(s_stat_buf, sizeof(s_stat_buf), s_cfg_authed);
             if (n > 0 && strcmp(s_stat_buf, s_stat_last) != 0) {
