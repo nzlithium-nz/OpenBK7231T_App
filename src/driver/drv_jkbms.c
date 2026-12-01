@@ -26,6 +26,7 @@
 #include "../httpserver/new_http.h"
 #include "../logging/logging.h"
 #include "../hal/hal_wifi.h"
+#include "../hal/hal_pins.h"
 #include "drv_uart.h"
 #include "drv_jkbms.h"
 
@@ -566,9 +567,17 @@ static int JK_HttpId(http_request_t* request){
     return 0;
 }
 
+// ES0 config/reset button: wired to GPIO12 (schematic: USB conn pin4 "ES0 GPIO12"),
+// shorts to GND when pressed. Hold >=6s -> clear WiFi -> reboot into provisioning
+// (matches the stock module's "ES0 配网控制, 拉低6秒以上"). Baked into firmware so
+// it works on every unit regardless of config (a ROM flash can't wipe it).
+#define JK_ES0_PIN        12
+#define JK_ES0_HOLD_TICKS 240   // ~6s at the ~25ms quick tick
+
 void JK_UART_Init(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
+    HAL_PIN_Setup_Input_Pullup(JK_ES0_PIN);   // ES0 reset button (active low)
     CMD_RegisterCommand("JKaddr", CMD_JKaddr, NULL);
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);
@@ -631,6 +640,21 @@ static void JK_PollSend(void){
 // poll that also parsed the reply on the NEXT second). That ~2s staleness - not
 // the BLE/WiFi transport - was why current lagged ~10s and read 0A.
 void JK_RunQuickTick(void){
+    // ES0 (GPIO12) hold-to-reset: held low >=6s -> clear WiFi, reboot to provisioning.
+    static int es0_low = 0, es0_fired = 0;
+    if (HAL_PIN_ReadDigitalInput(JK_ES0_PIN) == 0) {       // pressed (active low)
+        if (!es0_fired && ++es0_low >= JK_ES0_HOLD_TICKS) {
+            es0_fired = 1;
+            ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: ES0 held 6s - clearing WiFi, rebooting to provisioning");
+            CFG_SetWiFiSSID("");
+            CFG_SetWiFiPass("");
+            RESET_ScheduleModuleReset(2);
+        }
+    } else {
+        es0_low = 0; es0_fired = 0;                        // released -> re-arm
+    }
+
+    // JK Modbus poll state machine (~5Hz).
     static int tick = 0;
     tick++;
     switch (tick) {
