@@ -51,11 +51,13 @@ extern int JK_BuildBleCellInfoFrame(unsigned char *f /* [300] */);
 
 static struct bt_conn *s_conn = NULL;
 static volatile bool s_notify_en = false;
+static volatile bool s_stream = false;   /* app sent 0x96 -> stream cell-info ~1Hz, like a real JK */
 /* Name MUST contain "nzlfp" (case-insensitive): the NZ Lithium app's scan
    screen filters BLE results on platformName.contains('nzlfp') - see
    nzlithium_app lib/screens/scan_screen.dart. Else the dongle is hidden. */
 static char s_name[24] = "NzLfp-BMS";
 static uint8_t s_frame[JK_FRAME_LEN];
+static uint8_t s_stream_frame[JK_FRAME_LEN];  /* separate buffer for the 1Hz stream task (no race with s_frame) */
 
 /* NZ Lithium config service (A100) state - declared up here so the connect/
    disconnect callbacks (defined above the service block) can reset them. */
@@ -70,6 +72,7 @@ static volatile bool s_ble_ready = false;
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
 {
     s_notify_en = (value == BT_GATT_CCC_NOTIFY);
+    if (!s_notify_en) s_stream = false;   /* stop streaming if the app unsubscribes */
     printf("[NZLBLE] notify %s\r\n", s_notify_en ? "ON" : "OFF");
 }
 
@@ -82,14 +85,15 @@ static int nzl_on_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     const uint8_t *b = (const uint8_t *)buf;
     if (len >= 5 && b[0]==0xAA && b[1]==0x55 && b[2]==0x90 && b[3]==0xEB) {
         uint8_t cmd = b[4];
-        if (cmd == 0x96) {                 /* cell info -> 300-byte JK02 frame */
-            /* Only send when there is LIVE pack data. No live data -> send
-               nothing (never fabricate); the app just shows no/stale reading. */
-            if (JK_BuildBleCellInfoFrame(s_frame)) {
-                nzl_send_frame(s_frame, JK_FRAME_LEN);
-            } else {
-                printf("[NZLBLE] 0x96 but no live BMS data - not sending\r\n");
-            }
+        if (cmd == 0x96) {                 /* cell info -> START STREAMING */
+            /* A real JK BMS STREAMS cell-info ~1Hz after this one request - it does
+               NOT wait to be re-asked. We just flag streaming on; cfg_status_task
+               pushes a fresh frame every second. We deliberately do NOT also send
+               from here, so there is exactly ONE notify source - two senders could
+               interleave chunks and corrupt the app's 300-byte reassembly. First
+               frame arrives within <=1s. This is the fix for the ~9s app refresh
+               (current reading stuck at 0A between the app's slow re-polls). */
+            s_stream = true;
         } else {
             /* 0x97 device info + MOS writes (0x1D/0x1E/0x6B): Phase 3b */
             printf("[NZLBLE] cmd 0x%02x (unhandled yet)\r\n", cmd);
@@ -170,6 +174,7 @@ static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
     printf("[NZLBLE] DISCONNECTED (0x%02x)\r\n", reason);
     s_conn = NULL;
     s_notify_en = false;
+    s_stream = false;
     s_cfg_authed = false;
     s_stat_notify = false;
     nzl_adv_start();
@@ -304,6 +309,14 @@ static void cfg_status_task(void *arg)
                 strncpy(s_stat_last, s_stat_buf, sizeof(s_stat_last) - 1);
                 s_stat_last[sizeof(s_stat_last) - 1] = 0;
                 bt_gatt_notify(s_conn, CFG_STAT_ATTR, s_stat_buf, n);
+            }
+        }
+        /* 1Hz live cell-info stream (FFE1), like a real JK BMS. Sole frame sender.
+           Skips silently when there is no live pack data (frame builder returns 0),
+           so we never fabricate telemetry. */
+        if (s_conn && s_notify_en && s_stream) {
+            if (JK_BuildBleCellInfoFrame(s_stream_frame)) {
+                nzl_send_frame(s_stream_frame, JK_FRAME_LEN);
             }
         }
     }
