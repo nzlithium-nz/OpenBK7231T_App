@@ -508,32 +508,46 @@ static void jk_ap_ssid(char *out, int cap){
 }
 
 #ifdef PLATFORM_BL602
-extern int HAL_SetupWiFiAccessPointWithKey(const char* ssid, const char* key);
+extern int  HAL_SetupWiFiAccessPointWithKey(const char* ssid, const char* key);
+extern void NZL_SetBootToAP(int on);
 #endif
+
+// Params for the boot-time keyed SoftAP (consumed by user_main at boot when the
+// one-shot flag is set). Returns 1 with ssid+key filled if a valid >=8 char
+// per-device code exists, else 0. SSID NZLFP-<MAC4>, key = the BLE code.
+int JK_GetDirectApParams(char *ssid, int sc, char *key, int kc){
+    const char *k = CFG_GetMQTTPass();
+    if (!k || strlen(k) < 8) return 0;
+    jk_ap_ssid(ssid, sc);
+    strncpy(key, k, kc - 1);
+    key[kc - 1] = 0;
+    return 1;
+}
+
 // "Direct to phone" (A107): on-demand WPA2 SoftAP so a phone reads the pack with
 // no router. SSID NZLFP-<MAC4>, key = the per-device BLE code (serves /nzl/* on
-// 192.168.4.1). on=1 drops STA + brings the AP up live (BLE stays up); on=0
-// reboots back to STA (router creds kept) - the proven-reliable way to leave a
-// WiFi mode on BL602.
+// 192.168.4.1). Rather than switch WiFi mode live (that leaves the SoftAP's
+// association path half-initialised - it beacons but rejects joins), we set a
+// one-shot flag and reboot: the boot path brings the keyed AP up from a clean
+// stack. on=1 -> flag + reboot into AP; on=0 -> clear flag + reboot into STA
+// (router creds kept). Self-healing: any later power cycle returns to STA.
 void JK_BleDirectAP(int on){
-    if (!on){
-        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP off -> reboot to STA");
-        RESET_ScheduleModuleReset(2);
-        return;
-    }
 #ifdef PLATFORM_BL602
-    {
-        char ssid[24];
+    if (on){
         const char *key = CFG_GetMQTTPass();
-        jk_ap_ssid(ssid, sizeof(ssid));
         if (!key || strlen(key) < 8){
             ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP needs a >=8 char code; abort");
             return;
         }
-        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP on, SSID %s (WPA2)", ssid);
-        HAL_DisconnectFromWifi();
-        HAL_SetupWiFiAccessPointWithKey(ssid, key);
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP on -> reboot into keyed AP");
+        NZL_SetBootToAP(1);
+    } else {
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP off -> reboot to STA");
+        NZL_SetBootToAP(0);
     }
+    RESET_ScheduleModuleReset(2);
+#else
+    (void)on;
 #endif
 }
 

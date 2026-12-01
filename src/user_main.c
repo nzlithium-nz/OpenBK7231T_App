@@ -80,6 +80,17 @@ static int g_reset = 0;
 static int g_bHasWiFiConnected = 0;
 // is Open Access point or a client?
 static int g_bOpenAccessPointMode = 0;
+#ifdef PLATFORM_BL602
+// NZL "direct to phone": when the one-shot flag is set at boot, bring up a keyed
+// WPA2 SoftAP (from a clean stack) instead of connecting to STA.
+extern int  NZL_GetBootToAP(void);
+extern void NZL_SetBootToAP(int on);
+extern int  JK_GetDirectApParams(char *ssid, int sc, char *key, int kc);
+extern int  HAL_SetupWiFiAccessPointWithKey(const char* ssid, const char* key);
+static int  g_nzlKeyedAP = 0;
+static char g_nzlApSsid[24];
+static char g_nzlApKey[16];
+#endif
 // in safe mode, user can press a button to enter the unsafe one
 static int g_doUnsafeInitIn = 0;
 int g_bootFailures = 0;
@@ -1007,6 +1018,11 @@ void Main_OnEverySecond()
 		g_openAP--;
 		if (0 == g_openAP)
 		{
+#ifdef PLATFORM_BL602
+			if (g_nzlKeyedAP) {
+				HAL_SetupWiFiAccessPointWithKey(g_nzlApSsid, g_nzlApKey);
+			} else
+#endif
 			HAL_SetupWiFiOpenAccessPoint(CFG_GetDeviceName());
 			g_bOpenAccessPointMode = 1;
 		}
@@ -1585,6 +1601,21 @@ void Main_Init_After_Delay()
 
 	HAL_Configure_WDT();
 
+#ifdef PLATFORM_BL602
+	// NZL "direct to phone": one-shot flag set by A107=1 before a reboot. Clear
+	// it immediately (self-healing - a later power cycle returns to STA) and, if
+	// a valid per-device code exists, bring up the keyed WPA2 AP via the clean
+	// deferred g_openAP path instead of connecting to the router.
+	if (NZL_GetBootToAP()) {
+		NZL_SetBootToAP(0);
+		if (JK_GetDirectApParams(g_nzlApSsid, sizeof(g_nzlApSsid), g_nzlApKey, sizeof(g_nzlApKey))) {
+			g_nzlKeyedAP = 1;
+			g_openAP = 5;
+			ADDLOGF_INFO("NZL direct-AP boot: SSID %s (WPA2)", g_nzlApSsid);
+		}
+	}
+	if (!g_nzlKeyedAP)
+#endif
 	if ((*wifi_ssid == 0))
 	{
 		// start AP mode in 5 seconds

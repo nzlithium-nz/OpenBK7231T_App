@@ -325,15 +325,18 @@ static void cfg_scan_ccc(const struct bt_gatt_attr *attr, u16_t value)
 }
 
 /* A107 "direct to phone": write "1" -> WPA2 SoftAP (NZLFP-<MAC4>, key = device
-   code, drops STA, BLE stays up); write "0" -> reboot back to STA. Auth required
-   (it disrupts the router link). Read A102 for ap_ssid / ap_ip / mode. */
+   code; reboots into a clean WPA2 SoftAP); write "0" -> reboot back to STA.
+   Write "1" needs auth; write "0" does not. Read A102 for ap_ssid / ap_ip / mode. */
 static int cfg_dap_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                          const void *buf, u16_t len, u16_t offset, u8_t flags)
 {
     (void)conn; (void)attr; (void)offset; (void)flags;
-    if (!s_cfg_authed) { printf("[NZLCFG] direct-AP: not authed\r\n"); return len; }
     const uint8_t *b = (const uint8_t *)buf;
     int on = (len >= 1 && b[0] != '0' && b[0] != 0);
+    /* Enabling the AP drops the router link + starts a keyed hotspot -> gated.
+       Disabling (back to STA) only returns to the already-saved router and must
+       work after the enable-reboot clears the unlock, so it is NOT gated. */
+    if (on && !s_cfg_authed) { printf("[NZLCFG] direct-AP on: not authed\r\n"); return len; }
     printf("[NZLCFG] direct-AP %s\r\n", on ? "ON" : "OFF");
     JK_BleDirectAP(on);
     return len;

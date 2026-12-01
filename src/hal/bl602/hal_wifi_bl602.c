@@ -487,4 +487,25 @@ void HAL_DisableEnhancedFastConnect()
 }
 #endif
 
+// NZL "direct to phone": one-shot persistent flag that survives the software
+// reset. A107=1 sets it then reboots; the boot path reads it, brings up the
+// keyed SoftAP from a clean stack, and clears it (self-healing: any later power
+// cycle returns to STA automatically). Stored in easyflash like fcdata.
+void NZL_SetBootToAP(int on)
+{
+	if (on) {
+		unsigned char one = 1;
+		ef_set_env_blob("nzlap", &one, 1);
+	} else {
+		ef_del_env("nzlap");
+	}
+}
+
+int NZL_GetBootToAP(void)
+{
+	unsigned char v = 0;
+	int len = ef_get_env_blob("nzlap", &v, 1, NULL);
+	return (len == 1 && v == 1) ? 1 : 0;
+}
+
 #endif
