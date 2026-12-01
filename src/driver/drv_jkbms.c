@@ -441,8 +441,16 @@ void JK_BleApplyWifiJson(const char* json){
     jk_json_str(json, "password", pass, sizeof(pass));
     CFG_SetWiFiSSID(ssid);
     CFG_SetWiFiPass(pass);
-    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: BLE set wifi '%s', connecting", ssid);
-    Main_ConnectToWiFiNow();   // live connect - no reboot, BLE link stays up
+    // Reboot to join - do NOT live-connect. A live WiFi connect
+    // (Main_ConnectToWiFiNow) while the BLE link is up destabilizes the combined
+    // WiFi+BLE stack on BL602: the stack hangs, the software watchdog fires, BLE
+    // drops, and the app reports a connect failure/timeout. A power cycle then
+    // boots straight into station mode and joins perfectly - so we do exactly
+    // that automatically. Config is flushed before the reset; the app should
+    // expect a brief BLE drop then auto-reconnect (it already does after a manual
+    // power cycle). ~2s delay lets the BLE write ack first.
+    ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: BLE set wifi '%s', rebooting to join", ssid);
+    RESET_ScheduleModuleReset(2);
 }
 
 void JK_BleForgetWifi(void){
