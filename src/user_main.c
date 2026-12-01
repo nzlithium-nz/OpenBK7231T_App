@@ -1614,7 +1614,9 @@ void Main_Init_After_Delay()
 			ADDLOGF_INFO("NZL direct-AP boot: SSID %s (WPA2)", g_nzlApSsid);
 		}
 	}
-	if (!g_nzlKeyedAP)
+	if (g_nzlKeyedAP) {
+		// keyed WPA2 AP already scheduled via g_openAP above
+	} else
 #endif
 	if ((*wifi_ssid == 0))
 	{
