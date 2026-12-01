@@ -75,6 +75,7 @@ static char s_stat_last[200];
 static volatile bool s_ble_ready = false;
 static volatile bool s_scan_req = false;      /* A106: a scan was requested */
 static volatile bool s_scan_notify = false;   /* A106: app subscribed to results */
+static char s_scan_json[1600] = "[]";         /* A106 READ value: last scan as a JSON array */
 
 static void nzl_ccc_changed(const struct bt_gatt_attr *attr, u16_t value)
 {
@@ -186,6 +187,7 @@ static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
     s_stat_notify = false;
     s_scan_req = false;
     s_scan_notify = false;
+    strcpy(s_scan_json, "[]");
     nzl_adv_start();
 }
 
@@ -295,7 +297,24 @@ static int cfg_scan_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 {
     (void)conn; (void)attr; (void)buf; (void)offset; (void)flags;
     s_scan_req = true;
+    strcpy(s_scan_json, "{\"scanning\":1}");   /* READ returns this until the scan finishes */
     return len;
+}
+/* A106 READ: returns {"scanning":1} while a scan is in progress, then the result
+   as a JSON array [{"ssid":"..","rssi":..},..]. Long-read capable (offset). */
+static ssize_t cfg_scan_read(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                             void *buf, u16_t len, u16_t offset)
+{
+    /* If the app READs with no result yet (empty "[]") and no scan pending, kick
+       one off so a read-only client still works: this read returns {"scanning":1},
+       the next read returns the array. offset>0 is a continuation of a long read -
+       never re-trigger mid-read. */
+    if (offset == 0 && !s_scan_req &&
+        s_scan_json[0] == '[' && s_scan_json[1] == ']') {
+        s_scan_req = true;
+        strcpy(s_scan_json, "{\"scanning\":1}");
+    }
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, s_scan_json, strlen(s_scan_json));
 }
 static void cfg_scan_ccc(const struct bt_gatt_attr *attr, u16_t value)
 {
@@ -316,8 +335,8 @@ static struct bt_gatt_attr cfg_attrs[] = {
                            BT_GATT_PERM_WRITE, NULL, cfg_forg_write, NULL),
     BT_GATT_CHARACTERISTIC(NZLCFG_NAME, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
                            BT_GATT_PERM_WRITE, NULL, cfg_name_write, NULL),
-    BT_GATT_CHARACTERISTIC(NZLCFG_SCAN, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP | BT_GATT_CHRC_NOTIFY,
-                           BT_GATT_PERM_WRITE | BT_GATT_PERM_READ, NULL, cfg_scan_write, NULL),
+    BT_GATT_CHARACTERISTIC(NZLCFG_SCAN, BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP | BT_GATT_CHRC_NOTIFY,
+                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE, cfg_scan_read, cfg_scan_write, NULL),
     BT_GATT_CCC(cfg_scan_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 };
 static struct bt_gatt_service cfg_svc = BT_GATT_SERVICE(cfg_attrs);
@@ -367,18 +386,29 @@ static void cfg_scan_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(150 / portTICK_PERIOD_MS);
-        if (!(s_conn && s_scan_notify && s_scan_req)) continue;
+        if (!(s_conn && s_scan_req)) continue;   /* run on write even if app only READs */
         s_scan_req = false;
         int n = NZL_WifiScan(s_scan_list, (int)ARRAY_SIZE(s_scan_list));
-        int i;
+        int i, used = 1;
+        s_scan_json[0] = '[';
         for (i = 0; i < n; i++) {
-            char line[80];
-            int ln = snprintf(line, sizeof(line), "{\"ssid\":\"%s\",\"rssi\":%d}",
-                              s_scan_list[i].ssid, s_scan_list[i].rssi);
-            if (!(s_conn && s_scan_notify)) break;
-            bt_gatt_notify(s_conn, CFG_SCAN_ATTR, line, ln);
-            vTaskDelay(25 / portTICK_PERIOD_MS);   /* pace so the app keeps up */
+            int rem = (int)sizeof(s_scan_json) - used - 2;   /* reserve "]" + NUL */
+            int w;
+            if (rem < 60) break;
+            w = snprintf(s_scan_json + used, rem, "%s{\"ssid\":\"%s\",\"rssi\":%d}",
+                         i ? "," : "", s_scan_list[i].ssid, s_scan_list[i].rssi);
+            if (w < 0 || w >= rem) break;                    /* would truncate -> stop clean */
+            used += w;
+            if (s_conn && s_scan_notify) {                   /* also stream for notify clients */
+                char line[80];
+                int ln = snprintf(line, sizeof(line), "{\"ssid\":\"%s\",\"rssi\":%d}",
+                                  s_scan_list[i].ssid, s_scan_list[i].rssi);
+                bt_gatt_notify(s_conn, CFG_SCAN_ATTR, line, ln);
+                vTaskDelay(25 / portTICK_PERIOD_MS);
+            }
         }
+        s_scan_json[used++] = ']';
+        s_scan_json[used] = 0;
         if (s_conn && s_scan_notify) {
             static const char endm[] = "{\"end\":1}";
             bt_gatt_notify(s_conn, CFG_SCAN_ATTR, endm, sizeof(endm) - 1);
