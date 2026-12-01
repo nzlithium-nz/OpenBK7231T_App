@@ -70,8 +70,8 @@ static volatile bool s_cfg_authed = false;
 static int  s_auth_fails  = 0;        /* global, until power-cycle */
 static bool s_auth_locked = false;
 static volatile bool s_stat_notify = false;
-static char s_stat_buf[200];
-static char s_stat_last[200];
+static char s_stat_buf[256];
+static char s_stat_last[256];
 static volatile bool s_ble_ready = false;
 static volatile bool s_scan_req = false;      /* A106: a scan was requested */
 static volatile bool s_scan_notify = false;   /* A106: app subscribed to results */
@@ -207,6 +207,7 @@ extern void JK_BleApplyWifiJson(const char *json);
 extern void JK_BleForgetWifi(void);
 extern void JK_BleSetNameJson(const char *json);
 extern int  JK_BleBuildStatus(char *out, int cap, int authed);
+extern void JK_BleDirectAP(int on);
 extern void JK_EnsureProvisioned(void);
 
 #define NZLCFG_SVC  BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A100,0x1212,0xEFDE,0x1523,0x785FEABCD123))
@@ -216,6 +217,7 @@ extern void JK_EnsureProvisioned(void);
 #define NZLCFG_FORG BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A104,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_NAME BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A105,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 #define NZLCFG_SCAN BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A106,0x1212,0xEFDE,0x1523,0x785FEABCD123))
+#define NZLCFG_DAP  BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x0000A107,0x1212,0xEFDE,0x1523,0x785FEABCD123))
 
 /* config-service state (s_cfg_authed, s_auth_fails, s_auth_locked, s_stat_notify,
    s_stat_buf, s_stat_last) is declared near the top of this file. */
@@ -322,6 +324,21 @@ static void cfg_scan_ccc(const struct bt_gatt_attr *attr, u16_t value)
     s_scan_notify = (value == BT_GATT_CCC_NOTIFY);
 }
 
+/* A107 "direct to phone": write "1" -> WPA2 SoftAP (NZLFP-<MAC4>, key = device
+   code, drops STA, BLE stays up); write "0" -> reboot back to STA. Auth required
+   (it disrupts the router link). Read A102 for ap_ssid / ap_ip / mode. */
+static int cfg_dap_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                         const void *buf, u16_t len, u16_t offset, u8_t flags)
+{
+    (void)conn; (void)attr; (void)offset; (void)flags;
+    if (!s_cfg_authed) { printf("[NZLCFG] direct-AP: not authed\r\n"); return len; }
+    const uint8_t *b = (const uint8_t *)buf;
+    int on = (len >= 1 && b[0] != '0' && b[0] != 0);
+    printf("[NZLCFG] direct-AP %s\r\n", on ? "ON" : "OFF");
+    JK_BleDirectAP(on);
+    return len;
+}
+
 static struct bt_gatt_attr cfg_attrs[] = {
     BT_GATT_PRIMARY_SERVICE(NZLCFG_SVC),
     BT_GATT_CHARACTERISTIC(NZLCFG_AUTH, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
@@ -338,6 +355,8 @@ static struct bt_gatt_attr cfg_attrs[] = {
     BT_GATT_CHARACTERISTIC(NZLCFG_SCAN, BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP | BT_GATT_CHRC_NOTIFY,
                            BT_GATT_PERM_READ | BT_GATT_PERM_WRITE, cfg_scan_read, cfg_scan_write, NULL),
     BT_GATT_CCC(cfg_scan_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CHARACTERISTIC(NZLCFG_DAP, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                           BT_GATT_PERM_WRITE, NULL, cfg_dap_write, NULL),
 };
 static struct bt_gatt_service cfg_svc = BT_GATT_SERVICE(cfg_attrs);
 /* Status char declaration attr for notify: PRIMARY[0] AUTH[1,2] STAT[3,4] CCC[5]..

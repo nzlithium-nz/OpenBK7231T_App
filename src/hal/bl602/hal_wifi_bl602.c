@@ -415,6 +415,19 @@ int HAL_SetupWiFiOpenAccessPoint(const char* ssid)
 	return 0;
 }
 
+#if PLATFORM_BL602 && !PLATFORM_BL_NEW
+// WPA2 SoftAP (same as the open-AP path but with a passphrase). Used by the
+// NZ Lithium "direct to phone" feature: SSID NZLFP-<MAC4>, key = the per-device
+// BLE code. key must be >= 8 chars (WPA2) or the AP won't come up.
+int HAL_SetupWiFiAccessPointWithKey(const char* ssid, const char* key)
+{
+	g_bAccessPointMode = 1;
+	wifi_interface_t wifi_if = wifi_mgmr_ap_enable();
+	wifi_mgmr_ap_start(wifi_if, (char*)ssid, 0, (char*)key, 1);
+	return 0;
+}
+#endif
+
 #if PLATFORM_BL602
 void HAL_FastConnectToWiFi(const char* oob_ssid, const char* connect_key, obkStaticIP_t* ip)
 {

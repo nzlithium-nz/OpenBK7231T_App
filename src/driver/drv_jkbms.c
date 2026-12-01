@@ -493,6 +493,50 @@ static void jk_effective_name(char *out, int cap){
     }
 }
 
+// AP SSID for the "direct to phone" hotspot: NZLFP-<last4 MAC> (uppercase).
+static void jk_ap_ssid(char *out, int cap){
+    char mac[32], hex[16]; int k = 0; const char *p;
+    HAL_GetMACStr(mac);
+    for (p = mac; *p && k < 12; p++){
+        char c = *p;
+        if (c == ':') continue;
+        if (c >= 'a' && c <= 'z') c -= 32;
+        hex[k++] = c;
+    }
+    hex[k] = 0;
+    snprintf(out, cap, "NZLFP-%s", (k >= 4) ? hex + k - 4 : hex);
+}
+
+#ifdef PLATFORM_BL602
+extern int HAL_SetupWiFiAccessPointWithKey(const char* ssid, const char* key);
+#endif
+// "Direct to phone" (A107): on-demand WPA2 SoftAP so a phone reads the pack with
+// no router. SSID NZLFP-<MAC4>, key = the per-device BLE code (serves /nzl/* on
+// 192.168.4.1). on=1 drops STA + brings the AP up live (BLE stays up); on=0
+// reboots back to STA (router creds kept) - the proven-reliable way to leave a
+// WiFi mode on BL602.
+void JK_BleDirectAP(int on){
+    if (!on){
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP off -> reboot to STA");
+        RESET_ScheduleModuleReset(2);
+        return;
+    }
+#ifdef PLATFORM_BL602
+    {
+        char ssid[24];
+        const char *key = CFG_GetMQTTPass();
+        jk_ap_ssid(ssid, sizeof(ssid));
+        if (!key || strlen(key) < 8){
+            ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP needs a >=8 char code; abort");
+            return;
+        }
+        ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: direct-AP on, SSID %s (WPA2)", ssid);
+        HAL_DisconnectFromWifi();
+        HAL_SetupWiFiAccessPointWithKey(ssid, key);
+    }
+#endif
+}
+
 // Apply the stored/default name to the BLE advertisement (boot + after a rename).
 void JK_ApplyBleName(void){
     char eff[40];
@@ -513,12 +557,16 @@ int JK_BleBuildStatus(char* out, int cap, int authed){
     HAL_GetMACStr(mac);
     ap   = Main_IsOpenAccessPointMode();
     conn = Main_HasWiFiConnected();
+    char apssid[24];
+    jk_ap_ssid(apssid, sizeof(apssid));
     r = snprintf(out, cap,
         "{\"mac\":\"%s\",\"name\":\"%s\",\"fw\":\"1.0\",\"mode\":\"%s\","
-        "\"sta_ip\":\"%s\",\"rssi\":%i,\"bms\":%s,\"authed\":%s}",
+        "\"sta_ip\":\"%s\",\"ap_ssid\":\"%s\",\"ap_ip\":\"192.168.4.1\","
+        "\"rssi\":%i,\"bms\":%s,\"authed\":%s}",
         mac, CFG_GetShortDeviceName(),
         ap ? "ap" : (conn ? "sta" : "none"),
         (conn && !ap) ? HAL_GetMyIPString() : "",
+        apssid,
         HAL_GetWifiStrength(),
         g_valid ? "true" : "false",
         authed ? "true" : "false");
