@@ -84,6 +84,10 @@ extern int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t
 #define RX_CAP         512        /* reassembly ring: >= one frame + a chunk     */
 #define POLL_PERIOD_MS 1000       /* re-poll 0x96 at ~1 Hz, like the JK app      */
 #define STALE_MS       5000       /* no frame this long -> treat link as stale   */
+#define NOFRAME_MS     6000       /* no frame EVER this long after connect -> the */
+                                  /* JK UART-bridge module is stuck in AT/idle    */
+                                  /* mode; only a FRESH LL connection unsticks it */
+                                  /* (proven via btsnoop) -> drop and reconnect.  */
 
 /* ---- state ------------------------------------------------------------- */
 typedef enum { ST_IDLE, ST_SCAN, ST_CONNECTING, ST_DISCOVER, ST_SUBSCRIBE,
@@ -105,6 +109,7 @@ static struct bt_uuid_16 s_disc_uuid;             /* mutable uuid for discovery 
 static uint8_t  s_rx[RX_CAP];
 static int      s_rxlen = 0;
 static uint32_t s_last_frame_ms = 0;
+static volatile int s_got_frame = 0;      /* got >=1 JK frame on THIS connection */
 static uint32_t s_last_poll_ms  = 0;
 static int      s_sent_devinfo  = 0;
 static int      s_backoff_ms    = 0;
@@ -205,6 +210,7 @@ static void rx_feed(const uint8_t *d, int n) {
         if (second < 0) return;                      /* need the next SOF to bound it */
         JK_OnBleFrame(s_rx, second);                 /* [0, second) = one whole frame */
         s_frames++;
+        s_got_frame = 1;
         s_last_frame_ms = now_ms();
         memmove(s_rx, s_rx + second, s_rxlen - second);
         s_rxlen -= second;
@@ -323,7 +329,7 @@ static void on_probe_rsp(struct bt_conn *conn, u8_t err, struct bt_gatt_write_pa
 }
 
 static void start_discovery(struct bt_conn *conn) {
-    s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset(); s_rx0len = 0;
+    s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset(); s_rx0len = 0; s_got_frame = 0;
     s_probe_sent = 0; s_probe_rc = 0x7f; s_probe_err = 0x7f;
     memset(&s_disc, 0, sizeof(s_disc));   /* clean _req etc. across reconnects */
     s_disc.uuid = NULL;                   /* discover ALL primaries, match FFE0 in cb */
@@ -572,10 +578,22 @@ static void central_task(void *arg) {
             }
             if (!s_sent_devinfo) { jk_write_cmd(0x97); s_sent_devinfo = 1; s_last_poll_ms = t; }
             else if (t - s_last_poll_ms >= POLL_PERIOD_MS) { jk_write_cmd(0x96); s_last_poll_ms = t; }
-            /* link alive but BMS stopped answering (e.g. rotating auth) -> drop +
+            /* NO-FIRST-FRAME watchdog: if the module never sends a JK frame after we
+               connect+subscribe+poll, it is stuck in AT/idle mode. Correct polling does
+               NOT recover it (proven on the phone capture) - only a FRESH LL connection
+               does. So drop and let the task reconnect; each new link is a fresh chance
+               to catch the module serving data. (This is the case our old guard missed:
+               it keyed off s_last_frame_ms which stays 0 when no frame ever arrives.) */
+            if (!s_got_frame && s_connect_ms && (t - s_connect_ms > NOFRAME_MS)) {
+                printf("[NZLC] no first frame %ums after connect -> reconnect to unstick\r\n",
+                       (unsigned)(t - s_connect_ms));
+                if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                continue;
+            }
+            /* link was serving but BMS stopped answering (e.g. rotating auth) -> drop +
                reconnect so we never serve stale-forever. */
             if (s_last_frame_ms && (t - s_last_frame_ms > STALE_MS)) {
-                printf("[NZLC] no frames %ums -> reconnect\r\n", (unsigned)(t - s_last_frame_ms));
+                printf("[NZLC] frames stopped %ums -> reconnect\r\n", (unsigned)(t - s_last_frame_ms));
                 if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
                 s_last_frame_ms = 0;
             }
