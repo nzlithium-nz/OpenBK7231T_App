@@ -84,10 +84,13 @@ extern int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t
 #define RX_CAP         512        /* reassembly ring: >= one frame + a chunk     */
 #define POLL_PERIOD_MS 1000       /* re-poll 0x96 at ~1 Hz, like the JK app      */
 #define STALE_MS       5000       /* no frame this long -> treat link as stale   */
-#define NOFRAME_MS     6000       /* no frame EVER this long after connect -> the */
-                                  /* JK UART-bridge module is stuck in AT/idle    */
-                                  /* mode; only a FRESH LL connection unsticks it */
-                                  /* (proven via btsnoop) -> drop and reconnect.  */
+#define SETUP_TIMEOUT_MS 8000     /* connected but not RUN this long -> setup wedged */
+#define NOFRAME_MS     30000      /* no frame EVER this long after connect -> give */
+                                  /* up on THIS link and reconnect. The JK's MCU   */
+                                  /* can take several seconds after a BLE connect  */
+                                  /* to start streaming (the phone just WAITS);    */
+                                  /* 6s was tearing the link down right before the */
+                                  /* data would start. Be patient like the phone.  */
 
 /* ---- state ------------------------------------------------------------- */
 typedef enum { ST_IDLE, ST_SCAN, ST_CONNECTING, ST_DISCOVER, ST_SUBSCRIBE,
@@ -430,7 +433,11 @@ static void on_mtu(struct bt_conn *conn, u8_t err, struct bt_gatt_exchange_param
     s_mtu_err = (int)err;
     s_mtu_val = (unsigned)bt_gatt_get_mtu(conn);
     printf("[NZLC] MTU exchange %s mtu=%u\r\n", err ? "FAIL" : "ok", s_mtu_val);
-    start_discovery(conn);              /* proceed regardless of exchange result */
+    /* Skip GATT discovery entirely: on this JK pack the discover-all-primaries
+       request is often never answered, wedging us in ST_DISCOVER with no callback
+       and no timeout (that was the 6-hour freeze). We have the authoritative,
+       btsnoop-confirmed handles (FFE1 val=0x12, CCC=0x13), so subscribe directly. */
+    subscribe_fixed(conn);
 }
 
 void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
@@ -443,6 +450,10 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     printf("[NZLC] CONNECTED to BMS\r\n");
     s_connects++;
     s_connect_ms = now_ms();
+    /* per-connection resets (start_discovery used to do these; we now bypass it):
+       each fresh link must start with a clean frame/probe/reassembly state. */
+    s_got_frame = 0; s_probe_sent = 0; s_probe_rc = 0x7f; s_probe_err = 0x7f;
+    s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset(); s_rx0len = 0;
     OBK_BLE_PeripheralAdv(0);           /* single-link: stop app-facing adv while bridging */
     JK_SetBridgeLocked(s_target.a.val, 1);
     /* force LL Data Length Extension FIRST so the controller will accept the pack's
@@ -455,8 +466,8 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     s_mtu_err = -2; s_mtu_val = (unsigned)bt_gatt_get_mtu(c);   /* pre-exchange MTU */
     if (bt_gatt_exchange_mtu(c, &s_mtu) != 0) {
         s_mtu_err = -1;
-        printf("[NZLC] MTU exchange start FAIL -> discover anyway\r\n");
-        start_discovery(c);
+        printf("[NZLC] MTU exchange start FAIL -> subscribe anyway\r\n");
+        subscribe_fixed(c);
     }
 }
 
@@ -535,6 +546,8 @@ static void central_task(void *arg) {
         if (JK_GetBridgeTarget(a)) { memcpy(s_target.a.val, a, 6); s_have_target = 1; }
     }
     s_state = ST_IDLE;
+    (void)start_discovery;   /* kept for packs that need UUID discovery; the JK pack
+                                uses the fixed-handle path, so this stays referenced */
 
     for (;;) {
         uint32_t t;
@@ -575,6 +588,19 @@ static void central_task(void *arg) {
 
         /* (4) backoff between attempts */
         if (s_backoff_ms > 0) { s_backoff_ms -= 100; continue; }
+
+        /* (4b) GATT-SETUP watchdog: we have a link but never reached RUN (MTU or
+           subscribe wedged). This is the failure class that froze the dongle for
+           hours - nothing used to watch for it. Drop the link so we reconnect
+           fresh rather than sitting here forever. */
+        if (s_bms && s_connect_ms && s_state != ST_RUN && s_state != ST_SCAN &&
+            (t - s_connect_ms > SETUP_TIMEOUT_MS)) {
+            printf("[NZLC] setup stuck %ums (state=%d) -> reconnect\r\n",
+                   (unsigned)(t - s_connect_ms), (int)s_state);
+            s_nodata_cycles++;
+            bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+            continue;
+        }
 
         /* (5) RUN: poll the pack + stale guard */
         if (s_state == ST_RUN) {
