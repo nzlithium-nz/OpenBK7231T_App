@@ -221,7 +221,8 @@ extern void OBK_BLE_Central_RequestScan(void);
 extern int  OBK_BLE_Central_GetScanJson(char *out, int cap);
 extern void OBK_BLE_Central_Adopt(const unsigned char val6[6]);
 extern void OBK_BLE_Central_Forget(void);
-extern void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s);
+extern void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s,
+                                  unsigned *rxnotify, unsigned *rxbytes);
 
 // The adopted BMS MAC persists in the (unused-on-this-product) MQTT-host config
 // slot as a conventional MSB-first string "AA:BB:CC:DD:EE:FF". easyflash-backed,
@@ -811,12 +812,12 @@ static int JK_HttpId(http_request_t* request){
 #if defined(NZL_BLE_BRIDGE)
     // bridge mode: adopted pack, link state, and link-stability counters (drop monitor)
     {
-        unsigned cn=0, dr=0, fr=0, up=0;
-        OBK_BLE_Central_Stats(&cn, &dr, &fr, &up);
+        unsigned cn=0, dr=0, fr=0, up=0, rn=0, rb=0;
+        OBK_BLE_Central_Stats(&cn, &dr, &fr, &up, &rn, &rb);
         hprintf255(request, ",\"bridge\":true,\"pack\":\"%s\",\"linked\":%s",
                    JK_BRIDGE_MAC_SLOT_GET(), g_bridgeLocked ? "true" : "false");
-        hprintf255(request, ",\"connects\":%u,\"drops\":%u,\"frames\":%u,\"linkUpSec\":%u",
-                   cn, dr, fr, up);
+        hprintf255(request, ",\"connects\":%u,\"drops\":%u,\"frames\":%u,\"linkUpSec\":%u,\"rxnotify\":%u,\"rxbytes\":%u",
+                   cn, dr, fr, up, rn, rb);
     }
 #endif
     poststr(request, "}");

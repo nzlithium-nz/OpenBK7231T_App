@@ -103,6 +103,8 @@ static uint32_t     s_scan_until  = 0;
 static volatile unsigned s_connects = 0;   /* successful connects since boot */
 static volatile unsigned s_drops    = 0;   /* disconnects since boot         */
 static volatile unsigned s_frames   = 0;   /* JK frames received since boot  */
+static volatile unsigned s_rxnotify = 0;   /* FFE1 notifications received     */
+static volatile unsigned s_rxbytes  = 0;   /* total notify bytes received     */
 static uint32_t          s_connect_ms = 0; /* when the current link came up  */
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
@@ -130,34 +132,40 @@ static void jk_write_cmd(uint8_t cmd) {
    JK_FRAME_LEN bytes. Accumulate, align to SOF, dispatch whole frames. */
 static void rx_reset(void) { s_rxlen = 0; }
 
+/* Length-agnostic: a JK frame runs from one SOF (55 AA EB 90) to the next, so we
+   dispatch the bytes between two SOFs. Handles both the 300-byte JK02 format and
+   the older shorter frames without assuming a fixed length. The final frame before
+   a pause waits for the next SOF (JK streams ~1 Hz, so that's sub-second). */
 static void rx_feed(const uint8_t *d, int n) {
     int i;
     if (n <= 0) return;
-    if (s_rxlen + n > RX_CAP) {            /* overflow guard: resync on SOF */
-        rx_reset();
-    }
-    if (s_rxlen + n > RX_CAP) return;      /* still too big: drop this chunk */
+    s_rxbytes += (unsigned)n;
+    if (s_rxlen + n > RX_CAP) s_rxlen = 0;          /* overflow: resync */
+    if (s_rxlen + n > RX_CAP) return;
     memcpy(s_rx + s_rxlen, d, n);
     s_rxlen += n;
 
     for (;;) {
-        /* find SOF */
-        int sof = -1;
+        int first = -1, second = -1;
         for (i = 0; i + 4 <= s_rxlen; i++) {
-            if (s_rx[i]==0x55 && s_rx[i+1]==0xAA && s_rx[i+2]==0xEB && s_rx[i+3]==0x90) { sof = i; break; }
+            if (s_rx[i]==0x55 && s_rx[i+1]==0xAA && s_rx[i+2]==0xEB && s_rx[i+3]==0x90) {
+                if (first < 0) first = i; else { second = i; break; }
+            }
         }
-        if (sof < 0) {                      /* no SOF: keep only the last 3 bytes */
+        if (first < 0) {                             /* no SOF yet: keep last 3 bytes */
             if (s_rxlen > 3) { memmove(s_rx, s_rx + s_rxlen - 3, 3); s_rxlen = 3; }
             return;
         }
-        if (sof > 0) { memmove(s_rx, s_rx + sof, s_rxlen - sof); s_rxlen -= sof; }
-        if (s_rxlen < JK_FRAME_LEN) return; /* wait for the rest of the frame   */
-
-        JK_OnBleFrame(s_rx, JK_FRAME_LEN);
+        if (first > 0) {                             /* drop junk before the first SOF */
+            memmove(s_rx, s_rx + first, s_rxlen - first); s_rxlen -= first;
+            if (second >= 0) second -= first;
+        }
+        if (second < 0) return;                      /* need the next SOF to bound it */
+        JK_OnBleFrame(s_rx, second);                 /* [0, second) = one whole frame */
         s_frames++;
         s_last_frame_ms = now_ms();
-        memmove(s_rx, s_rx + JK_FRAME_LEN, s_rxlen - JK_FRAME_LEN);
-        s_rxlen -= JK_FRAME_LEN;
+        memmove(s_rx, s_rx + second, s_rxlen - second);
+        s_rxlen -= second;
     }
 }
 
@@ -165,6 +173,7 @@ static u8_t on_notify(struct bt_conn *conn, struct bt_gatt_subscribe_params *par
                       const void *data, u16_t length) {
     (void)conn; (void)params;
     if (!data) { s_sub.value_handle = 0; return BT_GATT_ITER_STOP; }  /* unsubscribed */
+    s_rxnotify++;
     rx_feed((const uint8_t *)data, (int)length);
     return BT_GATT_ITER_CONTINUE;
 }
@@ -452,11 +461,14 @@ static void central_task(void *arg) {
 
 /* Link-stability snapshot for /nzl/id (the drop monitor reads these). up_s is the
    current link's uptime in seconds (0 when down). */
-void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s) {
+void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s,
+                           unsigned *rxnotify, unsigned *rxbytes) {
     if (connects) *connects = s_connects;
     if (drops)    *drops    = s_drops;
     if (frames)   *frames   = s_frames;
     if (up_s)     *up_s     = (s_bms && s_connect_ms) ? (now_ms() - s_connect_ms) / 1000 : 0;
+    if (rxnotify) *rxnotify = s_rxnotify;
+    if (rxbytes)  *rxbytes  = s_rxbytes;
 }
 
 void OBK_BLE_Central_Start(void) {
