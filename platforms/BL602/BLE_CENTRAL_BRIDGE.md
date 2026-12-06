@@ -153,6 +153,37 @@ Data decode path: **no change** to the JK decoder — the app already decodes re
 frames; it just fetches them over WiFi instead of BLE. MACs are MSB-first strings.
 No new BLE characteristics needed.
 
+### Power-loss fallback + hand-off contract (for the app team)
+
+The dongle is powered from the pack it monitors, so if the pack hits UVP and the
+dongle loses power it goes dead until the pack charges back up. The firmware
+recovers itself on power-restore (WiFi creds + adopted pack MAC are persisted in
+easyflash → it auto-rejoins WiFi and auto-reconnects to the pack, no user action).
+
+While the dongle is dead it is **not** holding the BMS's one BLE connection slot, so
+the app can fall back to the **direct-BLE** path to the BMS (the app's original
+pre-dongle behaviour — same FFE0/FFE1, auth and decoder), range permitting (direct
+BLE talks to the JK's weak internal radio, so you must be near the pack).
+
+The BMS accepts **one** BLE connection at a time, so the app and the dongle can never
+both hold it. The app rule:
+
+> Prefer the dongle over WiFi whenever it is reachable (`GET /nzl/id` responds). Only
+> when the dongle is unreachable, fall back to connecting the BMS directly over BLE.
+> **When the dongle reappears** (`/nzl/id` responds again), **drop the direct-BLE link
+> to the BMS** so the dongle can reclaim the single slot, then resume reading over WiFi.
+
+If the app keeps the direct-BLE link up after the dongle revives, the dongle's central
+reconnect will keep failing (it backs off and retries forever — no deadlock, but no
+data through the dongle until the app releases the link). Full cycle, all automatic
+once the app follows the rule: dongle up → WiFi; pack dies → dongle dead → app
+direct-BLE; pack recovers → dongle back → app releases BLE → dongle re-takes it → WiFi.
+
+Power-sourcing note (hardware, not app): powering the dongle from an always-on rail
+(pre-discharge-MOS, same domain that keeps the BMS MCU alive through UVP) lets it ride
+through the cut and report the undervoltage/cutoff live, instead of going dark. On the
+switched load side it dies and auto-recovers, leaving a blind spot during the outage.
+
 ---
 
 ## Bench gates (must pass before this is trusted on a customer unit)
