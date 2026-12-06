@@ -5,9 +5,9 @@
  * JK BMS *over the BMS's own BLE* (dongle = central / GATT client on FFE0/FFE1),
  * pulls the JK02 cell-info (0x96) and device-info (0x97) frames, and hands them
  * to the driver (JK_OnBleFrame) which fills the SAME globals the Modbus path
- * fills. The app then reads the data over WiFi via /nzl/* - UNCHANGED.
+ * fills. The app then reads the data over WiFi via /nzl/ endpoints - UNCHANGED.
  *
- *     JK BMS --BLE(FFE0/FFE1)--> DONGLE(central) --WiFi(/nzl/*)--> app
+ *     JK BMS --BLE(FFE0/FFE1)--> DONGLE(central) --WiFi(/nzl)--> app
  *
  * This is the reliable single-BLE-link architecture: we never hold a second BLE
  * link (the app is on WiFi), so we don't stack BLE+BLE+WiFi on the one radio.
