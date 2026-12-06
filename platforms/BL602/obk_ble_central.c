@@ -122,6 +122,8 @@ static volatile int      s_write_rc = 0x7f;/* last write return code          */
 static volatile int      s_sub_rc   = 0x7f;/* subscribe return code (0x7f=n/a)*/
 static volatile unsigned s_mtu_val = 0;    /* negotiated ATT MTU after exchange */
 static volatile int      s_mtu_err = -2;   /* -2=not started,-1=start failed,>=0=exchange cb err */
+static uint8_t           s_rx0[20];        /* raw bytes of the FIRST notification  */
+static volatile int      s_rx0len = 0;     /* its length (to inspect what pack sends) */
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -191,6 +193,10 @@ static u8_t on_notify(struct bt_conn *conn, struct bt_gatt_subscribe_params *par
     (void)conn; (void)params;
     if (!data) { s_sub.value_handle = 0; return BT_GATT_ITER_STOP; }  /* unsubscribed */
     s_rxnotify++;
+    if (s_rx0len == 0 && length > 0) {               /* snapshot the first notification */
+        int n = (int)length; if (n > (int)sizeof(s_rx0)) n = sizeof(s_rx0);
+        memcpy(s_rx0, data, n); s_rx0len = n;
+    }
     rx_feed((const uint8_t *)data, (int)length);
     return BT_GATT_ITER_CONTINUE;
 }
@@ -283,7 +289,7 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 }
 
 static void start_discovery(struct bt_conn *conn) {
-    s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
+    s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset(); s_rx0len = 0;
     memset(&s_disc, 0, sizeof(s_disc));   /* clean _req etc. across reconnects */
     s_disc.uuid = NULL;                   /* discover ALL primaries, match FFE0 in cb */
     s_disc.func = on_discover;
@@ -555,12 +561,17 @@ void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames
 
 /* GATT-setup diagnostics for /nzl/bmsdbg (pinpoints a no-data link). */
 int OBK_BLE_Central_Dbg(char *out, int cap) {
+    char hex[48]; int i, p = 0;
+    int ccw = s_bms ? (int)atomic_test_bit(s_sub.flags, BT_GATT_SUBSCRIBE_FLAG_WRITE_PENDING) : -1;
+    for (i = 0; i < s_rx0len && p + 3 < (int)sizeof(hex); i++)
+        p += snprintf(hex + p, sizeof(hex) - p, "%02x", s_rx0[i]);
+    hex[p] = 0;
     return snprintf(out, cap,
-        "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"writes\":%u,\"writeRc\":%d,"
-        "\"mtu\":%u,\"mtuErr\":%d,"
+        "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"ccW\":%d,\"writes\":%u,\"writeRc\":%d,"
+        "\"mtu\":%u,\"mtuErr\":%d,\"rx0\":\"%s\","
         "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
-        (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, s_writes, s_write_rc,
-        s_mtu_val, s_mtu_err,
+        (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, ccw, s_writes, s_write_rc,
+        s_mtu_val, s_mtu_err, hex,
         s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 
