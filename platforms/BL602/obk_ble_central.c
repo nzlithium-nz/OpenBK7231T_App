@@ -56,6 +56,14 @@ extern void OBK_BLE_PeripheralAdv(int on);
 #define JK_CHR_UUID  BT_UUID_DECLARE_16(0xFFE1)
 #define JK_CCC_UUID  BT_UUID_DECLARE_16(0x2902)
 
+/* Authoritative JK GATT handle map (from the S25 btsnoop, tshark-confirmed on the
+   real capture): FFE0 primary service spans 0x000e-0x0013; FFE1 VALUE handle =
+   0x0012 (writes 0x52 out, notifications 0x1b in); FFE1 CCC (0x2902) = 0x0013
+   (write 01 00 to enable notify). GATT is open - NO SMP/pairing/encryption on these
+   packs. Used as the fallback fast-path so we never depend on discover-by-UUID. */
+#define JK_FFE1_VAL_HANDLE 0x0012
+#define JK_FFE1_CCC_HANDLE 0x0013
+
 #define JK_FRAME_LEN   300        /* JK02 frames are 300 bytes (bench-confirm)   */
 #define RX_CAP         512        /* reassembly ring: >= one frame + a chunk     */
 #define POLL_PERIOD_MS 1000       /* re-poll 0x96 at ~1 Hz, like the JK app      */
@@ -185,21 +193,68 @@ static u8_t on_notify(struct bt_conn *conn, struct bt_gatt_subscribe_params *par
     return BT_GATT_ITER_CONTINUE;
 }
 
+/* ---- subscribe (used by both the discovered path and the fixed fallback) */
+static void do_subscribe(struct bt_conn *conn) {
+    /* clean struct each time: clears flags/node left over from a prior link */
+    memset(&s_sub, 0, sizeof(s_sub));
+    s_sub.notify       = on_notify;
+    s_sub.value_handle = s_ffe1_handle;
+    s_sub.ccc_handle   = s_ffe1_ccc;
+    s_sub.value        = BT_GATT_CCC_NOTIFY;   /* writes 01 00 to the CCC handle */
+    s_sub_rc = bt_gatt_subscribe(conn, &s_sub);
+    if (s_sub_rc == 0) {
+        s_state = ST_RUN;
+        s_sent_devinfo = 0;
+        s_last_poll_ms = 0;
+        s_last_frame_ms = 0;              /* stale-guard starts clean */
+        printf("[NZLC] subscribed (val=0x%x ccc=0x%x) -> RUN\r\n", s_ffe1_handle, s_ffe1_ccc);
+    } else {
+        /* don't wedge: drop so the task re-scans and retries from scratch */
+        printf("[NZLC] subscribe FAILED rc=%d -> reconnect\r\n", s_sub_rc);
+        if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    }
+}
+
+/* Fixed-handle fast path: skip discovery entirely and subscribe to the known JK
+   FFE1 value/CCC handles. The link is already stable; this bypasses the flaky
+   discover-by-UUID path the JK pack won't answer. */
+static void subscribe_fixed(struct bt_conn *conn) {
+    s_ffe1_handle = JK_FFE1_VAL_HANDLE;
+    s_ffe1_ccc    = JK_FFE1_CCC_HANDLE;
+    printf("[NZLC] fixed JK handles val=0x%x ccc=0x%x\r\n", s_ffe1_handle, s_ffe1_ccc);
+    do_subscribe(conn);
+}
+
 /* ---- GATT discovery (FFE0 -> FFE1 -> CCC) ------------------------------ */
 static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                         struct bt_gatt_discover_params *params) {
-    if (!attr) { printf("[NZLC] discover done (handle=%u)\r\n", s_ffe1_handle); return BT_GATT_ITER_STOP; }
+    if (!attr) {
+        /* a discovery phase ended. If we never reached RUN, discovery didn't yield
+           a working FFE1 subscription -> use the known-good fixed JK handles instead
+           of wedging in ST_DISCOVER forever. */
+        if (s_state != ST_RUN) {
+            printf("[NZLC] discover empty (ffe1=0x%x state=%d) -> fixed handles\r\n",
+                   s_ffe1_handle, (int)s_state);
+            subscribe_fixed(conn);
+        }
+        return BT_GATT_ITER_STOP;
+    }
 
     if (params->type == BT_GATT_DISCOVER_PRIMARY) {
-        /* found FFE0 service: now discover the FFE1 characteristic inside it */
+        /* discover-ALL primaries (uuid=NULL) and match FFE0 here in software - the
+           phone does exactly this (Read By Group Type). discover-by-UUID would emit
+           ATT Find By Type Value, which this JK pack does not answer. */
         struct bt_gatt_service_val *svc = (struct bt_gatt_service_val *)attr->user_data;
+        if (bt_uuid_cmp(svc->uuid, JK_SVC_UUID) != 0)
+            return BT_GATT_ITER_CONTINUE;          /* not FFE0: keep scanning primaries */
+        /* found FFE0: now discover the FFE1 characteristic inside its range */
         s_disc_uuid.uuid.type = BT_UUID_TYPE_16;
         s_disc_uuid.val = 0xFFE1;
         s_disc.uuid = &s_disc_uuid.uuid;
         s_disc.start_handle = attr->handle + 1;
         s_disc.end_handle   = svc->end_handle;
         s_disc.type = BT_GATT_DISCOVER_CHARACTERISTIC;
-        bt_gatt_discover(conn, &s_disc);
+        if (bt_gatt_discover(conn, &s_disc) != 0) subscribe_fixed(conn);
         return BT_GATT_ITER_STOP;
     }
     if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC) {
@@ -214,26 +269,12 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         s_disc.start_handle = s_ffe1_handle + 1;
         s_disc.end_handle   = 0xffff;
         s_disc.type = BT_GATT_DISCOVER_DESCRIPTOR;
-        bt_gatt_discover(conn, &s_disc);
+        if (bt_gatt_discover(conn, &s_disc) != 0) subscribe_fixed(conn);
         return BT_GATT_ITER_STOP;
     }
     if (params->type == BT_GATT_DISCOVER_DESCRIPTOR) {
         s_ffe1_ccc = attr->handle;
-        /* subscribe (clean struct each time: clears flags/node from a prior link) */
-        memset(&s_sub, 0, sizeof(s_sub));
-        s_sub.notify = on_notify;
-        s_sub.value_handle = s_ffe1_handle;
-        s_sub.ccc_handle = s_ffe1_ccc;
-        s_sub.value = BT_GATT_CCC_NOTIFY;
-        s_sub_rc = bt_gatt_subscribe(conn, &s_sub);
-        if (s_sub_rc == 0) {
-            s_state = ST_RUN;
-            s_sent_devinfo = 0;
-            s_last_poll_ms = 0;
-            printf("[NZLC] subscribed (val=%u ccc=%u) -> RUN\r\n", s_ffe1_handle, s_ffe1_ccc);
-        } else {
-            printf("[NZLC] subscribe FAILED rc=%d\r\n", s_sub_rc);
-        }
+        do_subscribe(conn);
         return BT_GATT_ITER_STOP;
     }
     return BT_GATT_ITER_STOP;
@@ -242,15 +283,16 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 static void start_discovery(struct bt_conn *conn) {
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
     memset(&s_disc, 0, sizeof(s_disc));   /* clean _req etc. across reconnects */
-    s_disc_uuid.uuid.type = BT_UUID_TYPE_16;
-    s_disc_uuid.val = 0xFFE0;
-    s_disc.uuid = &s_disc_uuid.uuid;
+    s_disc.uuid = NULL;                   /* discover ALL primaries, match FFE0 in cb */
     s_disc.func = on_discover;
     s_disc.start_handle = 0x0001;
     s_disc.end_handle   = 0xffff;
     s_disc.type = BT_GATT_DISCOVER_PRIMARY;
     s_state = ST_DISCOVER;
-    if (bt_gatt_discover(conn, &s_disc) != 0) { printf("[NZLC] discover start FAIL\r\n"); }
+    if (bt_gatt_discover(conn, &s_disc) != 0) {
+        printf("[NZLC] discover start FAIL -> fixed handles\r\n");
+        subscribe_fixed(conn);            /* never wedge: fall straight back */
+    }
 }
 
 /* ---- adv parse: capture FFE0 presence + advertised name --------------- */
