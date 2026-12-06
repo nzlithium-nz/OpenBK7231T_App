@@ -227,7 +227,17 @@ static void rx_feed(const uint8_t *d, int n) {
 static u8_t on_notify(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
                       const void *data, u16_t length) {
     (void)conn; (void)params;
-    if (!data) { s_sub.value_handle = 0; return BT_GATT_ITER_STOP; }  /* unsubscribed */
+    /* NULL data is NOT only an unsubscribe. This BL602 SDK defines
+       BFLB_BLE_PATCH_NOTIFY_WRITE_CCC_RSP (blestack .../port/include/config.h),
+       so gatt_write_ccc_rsp() calls this cb once with data==NULL right after a
+       SUCCESSFUL CCC subscribe write - as a "subscribe complete" signal that
+       stock Zephyr never sends. The old code treated that as "unsubscribed" and
+       zeroed s_sub.value_handle, which then made bt_gatt_notification()'s
+       (handle != params->value_handle) test fail for EVERY real notification
+       (0x12 != 0) -> all BMS data silently dropped (attN climbs, rxnotify=0,
+       frames=0). Keep the subscription intact: never touch value_handle here,
+       and stay subscribed (CONTINUE, not STOP). */
+    if (!data) { return BT_GATT_ITER_CONTINUE; }
     s_rxnotify++;
     if (s_rx0len == 0 && length > 0) {               /* snapshot the first notification */
         int n = (int)length; if (n > (int)sizeof(s_rx0)) n = sizeof(s_rx0);
