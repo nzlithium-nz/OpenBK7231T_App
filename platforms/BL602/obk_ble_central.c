@@ -140,6 +140,13 @@ static volatile unsigned s_mtu_val = 0;    /* negotiated ATT MTU after exchange 
 static volatile int      s_mtu_err = -2;   /* -2=not started,-1=start failed,>=0=exchange cb err */
 static uint8_t           s_rx0[20];        /* raw bytes of the FIRST notification  */
 static volatile int      s_rx0len = 0;     /* its length (to inspect what pack sends) */
+/* one-shot Write-WITH-Response probe: does the module ACK a write to FFE1? */
+static volatile int      s_probe_sent = 0;
+static volatile int      s_probe_rc   = 0x7f;  /* bt_gatt_write() return    */
+static volatile int      s_probe_err  = 0x7f;  /* ATT err in the response cb (0=ACKed) */
+static volatile unsigned s_probe_cnt  = 0;     /* responses received        */
+static uint8_t           s_probebuf[20];
+static struct bt_gatt_write_params s_wp;
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -304,8 +311,20 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     return BT_GATT_ITER_STOP;
 }
 
+/* Write-WITH-Response probe completion: records whether the module ACKed our write
+   to FFE1. err==0 => our writes DO reach the module's ATT (so no-data is module-side:
+   it isn't forwarding/serving BMS data). err!=0 or never-fires => our write path/handle
+   is the problem. Does NOT change the normal Write-Command polls. */
+static void on_probe_rsp(struct bt_conn *conn, u8_t err, struct bt_gatt_write_params *params) {
+    (void)conn; (void)params;
+    s_probe_err = (int)err;
+    s_probe_cnt++;
+    printf("[NZLC] probe write-rsp err=%d\r\n", (int)err);
+}
+
 static void start_discovery(struct bt_conn *conn) {
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset(); s_rx0len = 0;
+    s_probe_sent = 0; s_probe_rc = 0x7f; s_probe_err = 0x7f;
     memset(&s_disc, 0, sizeof(s_disc));   /* clean _req etc. across reconnects */
     s_disc.uuid = NULL;                   /* discover ALL primaries, match FFE0 in cb */
     s_disc.func = on_discover;
@@ -543,6 +562,14 @@ static void central_task(void *arg) {
 
         /* (5) RUN: poll the pack + stale guard */
         if (s_state == ST_RUN) {
+            if (!s_probe_sent) {   /* one-shot: does the module ACK a write to FFE1? */
+                jk_build_cmd(0x97, s_probebuf);
+                memset(&s_wp, 0, sizeof(s_wp));
+                s_wp.handle = s_ffe1_handle; s_wp.offset = 0;
+                s_wp.data = s_probebuf; s_wp.length = 20; s_wp.func = on_probe_rsp;
+                s_probe_rc = bt_gatt_write(s_bms, &s_wp);
+                s_probe_sent = 1;
+            }
             if (!s_sent_devinfo) { jk_write_cmd(0x97); s_sent_devinfo = 1; s_last_poll_ms = t; }
             else if (t - s_last_poll_ms >= POLL_PERIOD_MS) { jk_write_cmd(0x96); s_last_poll_ms = t; }
             /* link alive but BMS stopped answering (e.g. rotating auth) -> drop +
@@ -588,10 +615,10 @@ int OBK_BLE_Central_Dbg(char *out, int cap) {
     hex[p] = 0;
     return snprintf(out, cap,
         "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"ccW\":%d,\"writes\":%u,\"writeRc\":%d,"
-        "\"mtu\":%u,\"mtuErr\":%d,\"rxbuf\":%d,\"rx0\":\"%s\","
+        "\"mtu\":%u,\"mtuErr\":%d,\"rxbuf\":%d,\"probeRc\":%d,\"probeErr\":%d,\"probeCnt\":%u,\"rx0\":\"%s\","
         "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
         (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, ccw, s_writes, s_write_rc,
-        s_mtu_val, s_mtu_err, NZL_RXBUFLEN, hex,
+        s_mtu_val, s_mtu_err, NZL_RXBUFLEN, s_probe_rc, s_probe_err, s_probe_cnt, hex,
         s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 
