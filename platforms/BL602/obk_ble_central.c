@@ -110,6 +110,7 @@ static uint8_t  s_rx[RX_CAP];
 static int      s_rxlen = 0;
 static uint32_t s_last_frame_ms = 0;
 static volatile int s_got_frame = 0;      /* got >=1 JK frame on THIS connection */
+static volatile unsigned s_nodata_cycles = 0; /* consecutive connects with no frame */
 static uint32_t s_last_poll_ms  = 0;
 static int      s_sent_devinfo  = 0;
 static int      s_backoff_ms    = 0;
@@ -211,6 +212,7 @@ static void rx_feed(const uint8_t *d, int n) {
         JK_OnBleFrame(s_rx, second);                 /* [0, second) = one whole frame */
         s_frames++;
         s_got_frame = 1;
+        s_nodata_cycles = 0;                          /* served data -> reset backoff */
         s_last_frame_ms = now_ms();
         memmove(s_rx, s_rx + second, s_rxlen - second);
         s_rxlen -= second;
@@ -470,7 +472,15 @@ void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
     JK_SetBridgeLocked(s_target.a.val, 0);
     s_state = ST_IDLE;
-    s_backoff_ms = 800;                 /* brief backoff, then the loop re-scans */
+    /* Reconnect cadence scales with consecutive no-data cycles: a few FAST retries
+       first (catch a transient stuck module, like the phone's recovering reconnect),
+       then back WAY off so we (a) stop pointless churn and (b) FREE the pack's single
+       BLE connection - so the user can run the phone test / the module can settle /
+       a pack power cycle can take. A healthy or recovered link resets this to 0. */
+    if (s_nodata_cycles == 0)      s_backoff_ms = 800;    /* normal / was serving    */
+    else if (s_nodata_cycles < 4)  s_backoff_ms = 3000;   /* quick retries           */
+    else if (s_nodata_cycles < 10) s_backoff_ms = 20000;  /* back off, free the pack */
+    else                           s_backoff_ms = 60000;  /* stuck: ~1/min, pack free */
 }
 
 /* ---- app API (called from the HTTP thread in drv_jkbms.c) -------------- */
@@ -585,8 +595,9 @@ static void central_task(void *arg) {
                to catch the module serving data. (This is the case our old guard missed:
                it keyed off s_last_frame_ms which stays 0 when no frame ever arrives.) */
             if (!s_got_frame && s_connect_ms && (t - s_connect_ms > NOFRAME_MS)) {
-                printf("[NZLC] no first frame %ums after connect -> reconnect to unstick\r\n",
-                       (unsigned)(t - s_connect_ms));
+                s_nodata_cycles++;
+                printf("[NZLC] no first frame %ums (cycle %u) -> reconnect to unstick\r\n",
+                       (unsigned)(t - s_connect_ms), s_nodata_cycles);
                 if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
                 continue;
             }
@@ -634,10 +645,10 @@ int OBK_BLE_Central_Dbg(char *out, int cap) {
     return snprintf(out, cap,
         "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"ccW\":%d,\"writes\":%u,\"writeRc\":%d,"
         "\"mtu\":%u,\"mtuErr\":%d,\"rxbuf\":%d,\"probeRc\":%d,\"probeErr\":%d,\"probeCnt\":%u,\"rx0\":\"%s\","
-        "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
+        "\"nodata\":%u,\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
         (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, ccw, s_writes, s_write_rc,
         s_mtu_val, s_mtu_err, NZL_RXBUFLEN, s_probe_rc, s_probe_err, s_probe_cnt, hex,
-        s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
+        s_nodata_cycles, s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 
 void OBK_BLE_Central_Start(void) {
