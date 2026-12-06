@@ -72,6 +72,14 @@ extern int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t
 #define JK_FFE1_VAL_HANDLE 0x0012
 #define JK_FFE1_CCC_HANDLE 0x0013
 
+/* report the built host ACL RX buffer length (confirms the pre_build -D override
+   reached the stack build). -1 if the macro isn't in scope here. */
+#ifdef CONFIG_BT_RX_BUF_LEN
+#define NZL_RXBUFLEN CONFIG_BT_RX_BUF_LEN
+#else
+#define NZL_RXBUFLEN (-1)
+#endif
+
 #define JK_FRAME_LEN   300        /* JK02 frames are 300 bytes (bench-confirm)   */
 #define RX_CAP         512        /* reassembly ring: >= one frame + a chunk     */
 #define POLL_PERIOD_MS 1000       /* re-poll 0x96 at ~1 Hz, like the JK app      */
@@ -580,10 +588,10 @@ int OBK_BLE_Central_Dbg(char *out, int cap) {
     hex[p] = 0;
     return snprintf(out, cap,
         "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"ccW\":%d,\"writes\":%u,\"writeRc\":%d,"
-        "\"mtu\":%u,\"mtuErr\":%d,\"rx0\":\"%s\","
+        "\"mtu\":%u,\"mtuErr\":%d,\"rxbuf\":%d,\"rx0\":\"%s\","
         "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
         (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, ccw, s_writes, s_write_rc,
-        s_mtu_val, s_mtu_err, hex,
+        s_mtu_val, s_mtu_err, NZL_RXBUFLEN, hex,
         s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 

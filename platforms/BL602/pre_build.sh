@@ -262,7 +262,7 @@ if [ "$NZL_BLE_BRIDGE" = "1" ]; then
 	#     next to the global -DPLATFORM_BL602 in the SDK's project.mk.
 	PRJ="sdk/OpenBL602/make_scripts_riscv/project.mk"
 	if [ -f "$PRJ" ] && ! grep -q 'DNZL_BLE_BRIDGE' "$PRJ"; then
-		sed -i 's/CFLAGS += -DPLATFORM_BL602=1/CFLAGS += -DPLATFORM_BL602=1\nCFLAGS += -DNZL_BLE_BRIDGE=1/'   "$PRJ"
+		sed -i 's/CFLAGS += -DPLATFORM_BL602=1/CFLAGS += -DPLATFORM_BL602=1\nCFLAGS += -DNZL_BLE_BRIDGE=1\nCFLAGS += -DCONFIG_BT_RX_BUF_LEN=517\nCFLAGS += -DCONFIG_BT_RX_BUF_COUNT=8/'   "$PRJ"
 		sed -i 's/CXXFLAGS += -DPLATFORM_BL602=1/CXXFLAGS += -DPLATFORM_BL602=1\nCXXFLAGS += -DNZL_BLE_BRIDGE=1/' "$PRJ"
 	else
 		echo "PREBUILD BL602: note project.mk already carries -DNZL_BLE_BRIDGE (or not found)"
