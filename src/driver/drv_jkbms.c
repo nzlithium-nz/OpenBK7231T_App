@@ -139,6 +139,95 @@ static void jk_decode(const byte* p){
     CHANNEL_Set(5, (int)(g_deltaV * 1000.0f + 0.5f), 0); // cell delta mV
 }
 
+#if defined(NZL_BLE_BRIDGE)
+// ===================================================================
+// BLE-CENTRAL BRIDGE (Mode A): data source is the BMS's own BLE, not the wired
+// Modbus port. platforms/BL602/obk_ble_central.c holds a BLE-central link to the
+// pack, reassembles JK02 frames, and calls JK_OnBleFrame() here. We store the raw
+// 0x96/0x97 frames (served verbatim over WiFi at /nzl/frame + /nzl/devinfo, so the
+// app's own JK decoder is authoritative) and do a minimal scalar decode into the
+// SAME globals the Modbus path fills, so /nzl/status + /nzl/data keep working.
+// See platforms/BL602/BLE_CENTRAL_BRIDGE.md.
+// ===================================================================
+static unsigned char g_bleCell[300]; static int g_bleCellLen = 0;   // raw 0x96
+static unsigned char g_bleDev[300];  static int g_bleDevLen  = 0;   // raw 0x97
+static int  g_jkDataOffset = 0;      // 0 for <=24S, 16 for 32S (from devinfo; bench-pin)
+static unsigned char g_bridgeMac[6]; static int g_bridgeLocked = 0;
+
+// little-endian readers (JK BLE frames are LE; the Modbus block above is BE)
+static uint16_t rdU16le(const byte* p){ return (uint16_t)(p[0] | (p[1]<<8)); }
+static uint32_t rdU32le(const byte* p){ return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
+
+// Minimal scalar decode of a real JK02 cell-info (0x96) frame into the globals.
+// Offsets mirror JK_BuildBleCellInfoFrame (the dongle's 24S clone == real 24S
+// layout, dataOffset 0); g_jkDataOffset shifts the post-cell block for 32S.
+// NON-authoritative (liveness/monitor only): the app decodes /nzl/frame itself.
+static void JK_DecodeBleCell(const unsigned char* f, int n){
+    int o = g_jkDataOffset, c, good = 0; uint16_t lo = 0xFFFF, hi = 0;
+    g_cellMinIdx = g_cellMaxIdx = -1;
+    for (c = 0; c < MAX_CELLS; c++){
+        uint16_t mv;
+        if (6 + c*2 + 2 > n){ g_cellMv[c] = 0; continue; }
+        mv = rdU16le(f + 6 + c*2);
+        if (mv < 1000 || mv > 4600){ g_cellMv[c] = 0; continue; }
+        g_cellMv[c] = mv; good++;
+        if (mv < lo){ lo = mv; g_cellMinIdx = c; }
+        if (mv > hi){ hi = mv; g_cellMaxIdx = c; }
+    }
+    g_cells  = good;
+    g_deltaV = good ? (hi - lo) / 1000.0f : 0.0f;
+    g_avgV   = good ? ((lo + hi) / 2) / 1000.0f : 0.0f;
+    if (150 + o + 4 > n) return;        // frame too short for the scalar block
+    g_packV    = rdU32le(f + 118 + o) / 1000.0f;
+    g_packA    = (int32_t)rdU32le(f + 126 + o) / 1000.0f;
+    g_powerW   = g_packV * g_packA;
+    g_tB1      = (int16_t)rdU16le(f + 130 + o) / 10.0f;
+    g_tB2      = (int16_t)rdU16le(f + 132 + o) / 10.0f;
+    g_tMos     = (int16_t)rdU16le(f + 134 + o) / 10.0f;
+    g_soc      = f[141 + o]; if (g_soc > 100) g_soc = 100;
+    g_soh      = 100;                    // not in cell-info frame
+    g_remainAh = rdU32le(f + 142 + o) / 1000.0f;
+    g_designAh = rdU32le(f + 146 + o) / 1000.0f;
+    g_cycles   = rdU32le(f + 150 + o);
+    g_chgMos   = (166 + o < n) ? (f[166 + o] != 0) : 0;
+    g_dsgMos   = (167 + o < n) ? (f[167 + o] != 0) : 0;
+    g_valid    = (good > 0);
+    CHANNEL_Set(1, g_soc, 0);
+    CHANNEL_Set(2, (int)(g_packV * 100.0f + 0.5f), 0);
+    CHANNEL_Set(3, (int)(g_packA * 100.0f), 0);
+    CHANNEL_Set(4, (int)g_powerW, 0);
+    CHANNEL_Set(5, (int)(g_deltaV * 1000.0f + 0.5f), 0);
+}
+
+// Called by the central module for every reassembled JK frame from the BMS.
+void JK_OnBleFrame(const unsigned char* f, int n){
+    if (n < 5) return;
+    if (f[4] == 0x03){                   // device info (0x97 response)
+        int c = n < 300 ? n : 300;
+        memcpy(g_bleDev, f, c); g_bleDevLen = c;
+        // TODO(bench): derive 24S vs 32S from the model string / cell count and
+        // set g_jkDataOffset (0 or 16). Default 0 until pinned on a real pack.
+        return;
+    }
+    if (f[4] == 0x02){                   // cell info (0x96 response)
+        int c = n < 300 ? n : 300;
+        memcpy(g_bleCell, f, c); g_bleCellLen = c;
+        JK_DecodeBleCell(f, c);
+    }
+}
+
+// The central module asks which pack to connect to. Persisted adoption (A108)
+// is TODO; returning 0 makes the central bench-adopt the strongest nearby JK.
+int JK_GetBridgeTarget(unsigned char a[6]){ (void)a; return 0; }
+
+// The central reports lock/unlock of the BMS link (drives /nzl/id + liveness).
+void JK_SetBridgeLocked(const unsigned char a[6], int locked){
+    memcpy(g_bridgeMac, a, 6); g_bridgeLocked = locked;
+    if (!locked) g_valid = false;        // link down -> never serve stale data
+    snprintf(g_lastErr, sizeof(g_lastErr), locked ? "BLE linked" : "BLE searching");
+}
+#endif // NZL_BLE_BRIDGE
+
 static bool jk_try_parse(void){
     int cs = g_rxSeen;
     if (cs == 0){ strcpy(g_lastErr, "SILENT - 0 bytes back"); return false; }
@@ -605,23 +694,47 @@ int JK_BuildBleCellInfoFrame(unsigned char* f);   /* defined below */
 // (text/plain). The app (jk_frame_decoder.dart) runs the SAME decoder it uses over
 // BLE, so this is byte-for-byte the BLE frame. EMPTY body when there's no live
 // data (never fabricated - JK_BuildBleCellInfoFrame returns 0).
-static int JK_HttpFrame(http_request_t* request){
-    static const char HEXD[] = "0123456789abcdef";
-    unsigned char frame[300];
+static const char JK_HEXD[] = "0123456789abcdef";
+static void JK_PostHex(http_request_t* request, const unsigned char* src, int len){
     char hex[61];
     int i, j;
-    http_setup(request, httpMimeTypeText);
-    if (!JK_BuildBleCellInfoFrame(frame)) return 0;   // no live data -> empty body
-    for (i = 0; i < 300; i += 30){
-        for (j = 0; j < 30 && i + j < 300; j++){
-            hex[j*2]   = HEXD[(frame[i+j] >> 4) & 0xF];
-            hex[j*2+1] = HEXD[frame[i+j] & 0xF];
+    for (i = 0; i < len; i += 30){
+        for (j = 0; j < 30 && i + j < len; j++){
+            hex[j*2]   = JK_HEXD[(src[i+j] >> 4) & 0xF];
+            hex[j*2+1] = JK_HEXD[src[i+j] & 0xF];
         }
         hex[j*2] = 0;
         poststr(request, hex);
     }
+}
+
+static int JK_HttpFrame(http_request_t* request){
+    http_setup(request, httpMimeTypeText);
+#if defined(NZL_BLE_BRIDGE)
+    // Bridge mode: serve the REAL BMS 0x96 frame verbatim so the app's own JK
+    // decoder (via /nzl/devinfo for the variant) is authoritative. Empty until live.
+    if (g_valid && g_bleCellLen > 0){ JK_PostHex(request, g_bleCell, g_bleCellLen); }
+    return 0;
+#else
+    {
+        unsigned char frame[300];
+        if (!JK_BuildBleCellInfoFrame(frame)) return 0;   // no live data -> empty body
+        JK_PostHex(request, frame, 300);
+    }
+    return 0;
+#endif
+}
+
+#if defined(NZL_BLE_BRIDGE)
+// GET /nzl/devinfo - the real BMS 0x97 device-info frame, verbatim hex. The app
+// reads this once to pick the JK decoder variant (24S/32S), exactly as it does
+// over direct BLE (0x97 then 0x96). Empty body until a devinfo frame has arrived.
+static int JK_HttpDevInfo(http_request_t* request){
+    http_setup(request, httpMimeTypeText);
+    if (g_bleDevLen > 0){ JK_PostHex(request, g_bleDev, g_bleDevLen); }
     return 0;
 }
+#endif
 
 // GET /nzl/id - identity/status JSON (mirrors the BLE Status characteristic).
 static int JK_HttpId(http_request_t* request){
@@ -659,6 +772,9 @@ void JK_UART_Init(void){
     HTTP_RegisterCallback("/nzl/status", HTTP_GET, JK_HttpStatus, 0); // app: liveness probe
     HTTP_RegisterCallback("/nzl/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
     HTTP_RegisterCallback("/nzl/frame",  HTTP_GET, JK_HttpFrame,  0); // app: live JK frame (hex)
+#if defined(NZL_BLE_BRIDGE)
+    HTTP_RegisterCallback("/nzl/devinfo", HTTP_GET, JK_HttpDevInfo, 0); // app: real 0x97 (bridge)
+#endif
     HTTP_RegisterCallback("/nzl/id",     HTTP_GET, JK_HttpId,     0); // app: identity/status JSON
     HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)
     HTTP_RegisterCallback("/wifi",       HTTP_GET, JK_HttpWifiPage, 0); // branded WiFi setup page
@@ -724,13 +840,23 @@ void JK_RunQuickTick(void){
         es0_low = 0; es0_fired = 0;                        // released -> re-arm
     }
 
-    // JK Modbus poll state machine (~5Hz).
-    static int tick = 0;
-    tick++;
-    switch (tick) {
-        case 1: JK_PollSend(); break;   // send request
-        case 4: JK_PollRead(); break;   // ~75ms later: parse the reply (same cycle)
-        case 8: tick = 0;     break;    // ~200ms cycle -> ~5Hz
+    // JK Modbus poll state machine (~5Hz). In bridge mode the data source is the
+    // BMS's own BLE (obk_ble_central.c -> JK_OnBleFrame), so the wired poll is
+    // disabled - but kept compiled/referenced (no dead-code warnings) and gated
+    // at runtime by this build-constant.
+#if defined(NZL_BLE_BRIDGE)
+    const int bridge = 1;
+#else
+    const int bridge = 0;
+#endif
+    if (!bridge) {
+        static int tick = 0;
+        tick++;
+        switch (tick) {
+            case 1: JK_PollSend(); break;   // send request
+            case 4: JK_PollRead(); break;   // ~75ms later: parse the reply (same cycle)
+            case 8: tick = 0;     break;    // ~200ms cycle -> ~5Hz
+        }
     }
 }
 

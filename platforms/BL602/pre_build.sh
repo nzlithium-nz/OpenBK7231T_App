@@ -235,3 +235,37 @@ else
 	echo "PREBUILD BL602: WARN sharedApp main.c not found: $MAIN"
 fi
 # --------------------------------------------------------------------------
+
+# --- NZL Mode A: BLE-CENTRAL BRIDGE (opt-in via env NZL_BLE_BRIDGE=1) -------
+# Lets the dongle read the BMS over the BMS's OWN BLE (dongle = central) and
+# serve the app over WiFi (/nzl/*). See platforms/BL602/BLE_CENTRAL_BRIDGE.md.
+# OFF by default: obk_ble_central.c is an empty translation unit without the
+# define, and no central/observer roles are added -> the shipping wired build is
+# byte-identical. The bridge CI (nzl-jkbms-bl602-bridge.yaml) sets the env var.
+BLE_CENTRAL_SRC="platforms/BL602/obk_ble_central.c"
+if [ -f "$BLE_CENTRAL_SRC" ]; then
+	echo "PREBUILD BL602: installing obk_ble_central.c into sharedApp"
+	cp "$BLE_CENTRAL_SRC" "$SAD/obk_ble_central.c"
+else
+	echo "PREBUILD BL602: WARN $BLE_CENTRAL_SRC not found"
+fi
+
+if [ "$NZL_BLE_BRIDGE" = "1" ]; then
+	echo "PREBUILD BL602: NZL_BLE_BRIDGE=1 -> enabling BLE central+observer and -DNZL_BLE_BRIDGE"
+	# (a) enable central + observer roles for the stack build (peripheral stays on
+	#     for setup/config; CONFIG_BT_CONN stays 1 -> single link at a time, Mode A).
+	if [ -f "$PC" ] && ! grep -q '^CONFIG_BT_CENTRAL:=1' "$PC"; then
+		printf '\nCONFIG_BT_CENTRAL:=1\nCONFIG_BT_OBSERVER:=1\n' >> "$PC"
+	fi
+	# (b) global -DNZL_BLE_BRIDGE so BOTH the OpenBeken src (drv_jkbms.c, symlinked
+	#     into shared/src) AND the platform BLE files (obk_ble*.c) see it. Injected
+	#     next to the global -DPLATFORM_BL602 in the SDK's project.mk.
+	PRJ="sdk/OpenBL602/make_scripts_riscv/project.mk"
+	if [ -f "$PRJ" ] && ! grep -q 'DNZL_BLE_BRIDGE' "$PRJ"; then
+		sed -i 's/CFLAGS += -DPLATFORM_BL602=1/CFLAGS += -DPLATFORM_BL602=1\nCFLAGS += -DNZL_BLE_BRIDGE=1/'   "$PRJ"
+		sed -i 's/CXXFLAGS += -DPLATFORM_BL602=1/CXXFLAGS += -DPLATFORM_BL602=1\nCXXFLAGS += -DNZL_BLE_BRIDGE=1/' "$PRJ"
+	else
+		echo "PREBUILD BL602: note project.mk already carries -DNZL_BLE_BRIDGE (or not found)"
+	fi
+fi
+# --------------------------------------------------------------------------

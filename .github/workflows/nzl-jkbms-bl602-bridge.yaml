@@ -1,0 +1,80 @@
+name: NZL JK BMS gateway (BL602) - BLE-CENTRAL BRIDGE
+
+# Builds the Mode-A BLE-central bridge firmware (dongle reads the BMS over BLE,
+# serves the app over WiFi). Separate from production: triggers only on the
+# ble-central-bridge branch and publishes to its OWN release tag, so the
+# jkbms-bl602-latest release the production flasher uses is never touched.
+# See platforms/BL602/BLE_CENTRAL_BRIDGE.md.
+
+on:
+  push:
+    branches: [ ble-central-bridge ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build OpenBL602 + JKBMS driver (bridge)
+    runs-on: ubuntu-22.04
+    env:
+      NZL_BLE_BRIDGE: "1"      # read by platforms/BL602/pre_build.sh
+    steps:
+      - name: Source checkout
+        uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          architecture: 'x64'
+          cache: 'pip'
+
+      - name: Build (NZL_BLE_BRIDGE=1)
+        run: |
+          set -o pipefail
+          make APP_VERSION=jkbms-bl602 APP_NAME=OpenBL602 OpenBL602 2>&1 | tee build.log
+
+      - name: Publish build log on failure (public, no auth to read)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          grep -nE "error:|Error|undefined reference|overflow|No such file|will not fit|collect2" build.log | tail -60 > build_errors.txt || true
+          gh release delete jkbms-bl602-bridge-buildlog --yes --cleanup-tag || true
+          gh release create jkbms-bl602-bridge-buildlog \
+            --target "$GITHUB_SHA" \
+            --title "BL602 bridge build log $GITHUB_SHA" \
+            --notes "stdout+stderr of the failed bridge make, plus filtered error lines" \
+            build.log build_errors.txt
+
+      - name: Show outputs
+        run: ls -la output/jkbms-bl602/
+
+      - name: Collect whole-flash image + build_out tarball
+        run: |
+          APP=sdk/OpenBL602/customer_app/bl602_sharedApp
+          cp "$APP"/build_out/whole_*.bin output/jkbms-bl602/ 2>/dev/null || true
+          {
+            echo "=== whole images ==="
+            ls -la "$APP"/build_out/whole_*.bin 2>/dev/null
+            echo "=== NZL_BLE_BRIDGE define present? ==="
+            grep -n 'NZL_BLE_BRIDGE' sdk/OpenBL602/make_scripts_riscv/project.mk 2>/dev/null | head
+            echo "=== BT roles in proj_config ==="
+            grep -nE 'CONFIG_BT_(CENTRAL|OBSERVER|PERIPHERAL|CONN)' "$APP/proj_config.mk" 2>/dev/null | head
+            echo "=== build_out tree ==="
+            find "$APP/build_out" -maxdepth 4 -type f | sort
+          } > output/jkbms-bl602/bl602_bridge_tree.txt 2>&1
+          tar czf output/jkbms-bl602/bl602_build_out.tgz -C "$APP" build_out 2>/dev/null || true
+          ls -la output/jkbms-bl602/
+
+      - name: Publish as a release (separate tag from production)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete jkbms-bl602-bridge --yes --cleanup-tag || true
+          gh release create jkbms-bl602-bridge \
+            --target "$GITHUB_SHA" \
+            --title "JK BMS gateway (BL602) BLE-central bridge - build $GITHUB_SHA" \
+            --notes "Mode A: dongle reads the BMS over BLE (central), serves the app over WiFi. TEST build - not for production. OTA the .xz.ota onto a bench unit, or flash the whole image. See BLE_CENTRAL_BRIDGE.md." \
+            output/jkbms-bl602/*

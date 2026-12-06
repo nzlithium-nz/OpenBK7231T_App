@@ -36,6 +36,16 @@
 #include "gatt.h"
 #include "uuid.h"
 
+#if defined(NZL_BLE_BRIDGE)
+/* BLE-central bridge (platforms/BL602/obk_ble_central.c): the central holds a
+   link to the BMS. bt_conn_cb fires for both roles, so we route a conn that the
+   central owns to it instead of treating it as the app connecting. */
+extern void OBK_BLE_Central_Start(void);
+extern int  OBK_BLE_Central_OwnsConn(struct bt_conn *c);
+extern void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err);
+extern void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason);
+#endif
+
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
@@ -152,6 +162,18 @@ static void nzl_adv_start(void)
     printf("[NZLBLE] advertising as '%s' svc FFE0 (start err %d)\r\n", s_name, err);
 }
 
+#if defined(NZL_BLE_BRIDGE)
+/* Called by the central module to pause app-facing advertising while a central
+   link to the BMS is up (single-BLE-link Mode A), and resume it while searching.
+   Never touches an active app (peripheral) connection. */
+void OBK_BLE_PeripheralAdv(int on)
+{
+    if (!s_ble_ready || s_conn) return;   /* app connected as peripheral: leave as-is */
+    if (on) nzl_adv_start();
+    else    bt_le_adv_stop();
+}
+#endif
+
 /* Live-update the advertised BLE name (drv_jkbms enforces the NzLfp prefix before
    calling this, so a rename can never hide the dongle from the app). */
 void OBK_BLE_SetName(const char *name)
@@ -169,6 +191,9 @@ void OBK_BLE_SetName(const char *name)
 
 static void nzl_connected(struct bt_conn *conn, u8_t err)
 {
+#if defined(NZL_BLE_BRIDGE)
+    if (OBK_BLE_Central_OwnsConn(conn)) { OBK_BLE_Central_Connected(conn, err); return; }
+#endif
     if (err) { printf("[NZLBLE] connect failed (0x%02x)\r\n", err); return; }
     s_conn = conn;
     s_cfg_authed = false;          /* re-auth required per connection */
@@ -179,6 +204,9 @@ static void nzl_connected(struct bt_conn *conn, u8_t err)
 
 static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
 {
+#if defined(NZL_BLE_BRIDGE)
+    if (OBK_BLE_Central_OwnsConn(conn)) { OBK_BLE_Central_Disconnected(conn, reason); return; }
+#endif
     printf("[NZLBLE] DISCONNECTED (0x%02x)\r\n", reason);
     s_conn = NULL;
     s_notify_en = false;
@@ -453,6 +481,11 @@ static void nzl_bt_ready(int err)
     xTaskCreate(cfg_scan_task, "nzlscan", 2048, NULL, 9, NULL);   /* A106 Wi-Fi scan */
     s_ble_ready = true;
     nzl_adv_start();
+#if defined(NZL_BLE_BRIDGE)
+    /* Bridge mode: bring up the BLE-central link to the pack. It manages app-facing
+       advertising via OBK_BLE_PeripheralAdv() (adv while searching, off while linked). */
+    OBK_BLE_Central_Start();
+#endif
 }
 
 /* Called once from the app after Main_Init() (WiFi fw already up for coexistence). */
