@@ -368,6 +368,19 @@ static void start_connect_scan(void) {
 /* ---- connection callbacks (routed here by obk_ble.c) ------------------- */
 int OBK_BLE_Central_OwnsConn(struct bt_conn *c) { return (s_bms && c == s_bms); }
 
+/* ATT MTU exchange: the JK streams ~300-byte cell-info frames and only answers in
+   full once the MTU is raised (the phone negotiates 517). At the default MTU 23 the
+   pack barely responds (observed: one 4-byte notify, then silence). Our ceiling
+   BT_ATT_MTU=247 gives 244-byte notifications - plenty. Do the exchange first, then
+   discover+subscribe in the callback. Discovery itself works at any MTU. */
+static struct bt_gatt_exchange_params s_mtu;
+static void on_mtu(struct bt_conn *conn, u8_t err, struct bt_gatt_exchange_params *params) {
+    (void)params;
+    printf("[NZLC] MTU exchange %s mtu=%u\r\n", err ? "FAIL" : "ok",
+           (unsigned)bt_gatt_get_mtu(conn));
+    start_discovery(conn);              /* proceed regardless of exchange result */
+}
+
 void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     if (err) {
         printf("[NZLC] connect err 0x%02x\r\n", err);
@@ -380,7 +393,13 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     s_connect_ms = now_ms();
     OBK_BLE_PeripheralAdv(0);           /* single-link: stop app-facing adv while bridging */
     JK_SetBridgeLocked(s_target.a.val, 1);
-    start_discovery(c);
+    /* raise the ATT MTU before touching GATT, then discover in on_mtu() */
+    memset(&s_mtu, 0, sizeof(s_mtu));
+    s_mtu.func = on_mtu;
+    if (bt_gatt_exchange_mtu(c, &s_mtu) != 0) {
+        printf("[NZLC] MTU exchange start FAIL -> discover anyway\r\n");
+        start_discovery(c);
+    }
 }
 
 void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
