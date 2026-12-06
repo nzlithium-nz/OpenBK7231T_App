@@ -105,6 +105,8 @@ static volatile unsigned s_drops    = 0;   /* disconnects since boot         */
 static volatile unsigned s_frames   = 0;   /* JK frames received since boot  */
 static volatile unsigned s_rxnotify = 0;   /* FFE1 notifications received     */
 static volatile unsigned s_rxbytes  = 0;   /* total notify bytes received     */
+static volatile unsigned s_last_reason = 0;/* HCI reason of the last disconnect */
+static volatile unsigned s_last_uplen  = 0;/* seconds the last link stayed up   */
 static uint32_t          s_connect_ms = 0; /* when the current link came up  */
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
@@ -333,7 +335,11 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
 
 void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
     printf("[NZLC] BMS DISCONNECTED 0x%02x\r\n", reason);
-    if (s_connect_ms) s_drops++;        /* count only a real link going down */
+    if (s_connect_ms) {                 /* count only a real link going down */
+        s_drops++;
+        s_last_reason = reason;
+        s_last_uplen  = (now_ms() - s_connect_ms) / 1000;
+    }
     s_connect_ms = 0;
     if (s_bms) { bt_conn_unref(s_bms); s_bms = NULL; }
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
@@ -462,13 +468,15 @@ static void central_task(void *arg) {
 /* Link-stability snapshot for /nzl/id (the drop monitor reads these). up_s is the
    current link's uptime in seconds (0 when down). */
 void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s,
-                           unsigned *rxnotify, unsigned *rxbytes) {
+                           unsigned *rxnotify, unsigned *rxbytes, unsigned *last_reason, unsigned *last_uplen) {
     if (connects) *connects = s_connects;
     if (drops)    *drops    = s_drops;
     if (frames)   *frames   = s_frames;
     if (up_s)     *up_s     = (s_bms && s_connect_ms) ? (now_ms() - s_connect_ms) / 1000 : 0;
     if (rxnotify) *rxnotify = s_rxnotify;
     if (rxbytes)  *rxbytes  = s_rxbytes;
+    if (last_reason) *last_reason = s_last_reason;
+    if (last_uplen)  *last_uplen  = s_last_uplen;
 }
 
 void OBK_BLE_Central_Start(void) {
