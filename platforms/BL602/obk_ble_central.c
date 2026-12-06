@@ -52,6 +52,14 @@ extern void JK_SetBridgeLocked(const unsigned char a[6], int locked);
    and peripheral never run concurrently in Mode A. */
 extern void OBK_BLE_PeripheralAdv(int on);
 
+/* Internal stack API (defined in hci_core.c, not in a public header): force the LL
+   Data Length Extension. Without DLE the BL602 controller delivers only tiny
+   single-LL-PDU notifications (e.g. the JK module's 4-byte "AT\r\n" idle banner) and
+   DROPS the pack's large 112-128 byte cell-info notifications - which is exactly the
+   symptom (rxnotify<=1, rxbytes<=4, frames=0). Requesting 251 octets lets a whole
+   128-byte notification arrive in one LL PDU. */
+extern int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t tx_time);
+
 #define JK_SVC_UUID  BT_UUID_DECLARE_16(0xFFE0)
 #define JK_CHR_UUID  BT_UUID_DECLARE_16(0xFFE1)
 #define JK_CCC_UUID  BT_UUID_DECLARE_16(0x2902)
@@ -402,6 +410,10 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     s_connect_ms = now_ms();
     OBK_BLE_PeripheralAdv(0);           /* single-link: stop app-facing adv while bridging */
     JK_SetBridgeLocked(s_target.a.val, 1);
+    /* force LL Data Length Extension FIRST so the controller will accept the pack's
+       128-byte notifications (without this they're silently dropped). 251 octets,
+       2120us = max at 1M PHY. */
+    bt_le_set_data_len(c, 251, 2120);
     /* raise the ATT MTU before touching GATT, then discover in on_mtu() */
     memset(&s_mtu, 0, sizeof(s_mtu));
     s_mtu.func = on_mtu;
