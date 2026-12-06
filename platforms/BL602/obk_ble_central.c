@@ -99,6 +99,12 @@ static volatile int s_scan_req    = 0;   /* app asked for a LIST scan   */
 static volatile int s_scan_active = 0;   /* a LIST scan is in progress  */
 static uint32_t     s_scan_until  = 0;
 
+/* ---- link-stability counters (exposed at /nzl/id for the drop monitor) - */
+static volatile unsigned s_connects = 0;   /* successful connects since boot */
+static volatile unsigned s_drops    = 0;   /* disconnects since boot         */
+static volatile unsigned s_frames   = 0;   /* JK frames received since boot  */
+static uint32_t          s_connect_ms = 0; /* when the current link came up  */
+
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
 /* JK 20-byte command: AA 55 90 EB <cmd> 00 [13x00 auth] <crc>. First-connect
@@ -148,6 +154,7 @@ static void rx_feed(const uint8_t *d, int n) {
         if (s_rxlen < JK_FRAME_LEN) return; /* wait for the rest of the frame   */
 
         JK_OnBleFrame(s_rx, JK_FRAME_LEN);
+        s_frames++;
         s_last_frame_ms = now_ms();
         memmove(s_rx, s_rx + JK_FRAME_LEN, s_rxlen - JK_FRAME_LEN);
         s_rxlen -= JK_FRAME_LEN;
@@ -308,6 +315,8 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
         return;
     }
     printf("[NZLC] CONNECTED to BMS\r\n");
+    s_connects++;
+    s_connect_ms = now_ms();
     OBK_BLE_PeripheralAdv(0);           /* single-link: stop app-facing adv while bridging */
     JK_SetBridgeLocked(s_target.a.val, 1);
     start_discovery(c);
@@ -315,6 +324,8 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
 
 void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
     printf("[NZLC] BMS DISCONNECTED 0x%02x\r\n", reason);
+    if (s_connect_ms) s_drops++;        /* count only a real link going down */
+    s_connect_ms = 0;
     if (s_bms) { bt_conn_unref(s_bms); s_bms = NULL; }
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
     JK_SetBridgeLocked(s_target.a.val, 0);
@@ -437,6 +448,15 @@ static void central_task(void *arg) {
             OBK_BLE_PeripheralAdv(1);   /* no pack yet: stay reachable for setup */
         }
     }
+}
+
+/* Link-stability snapshot for /nzl/id (the drop monitor reads these). up_s is the
+   current link's uptime in seconds (0 when down). */
+void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s) {
+    if (connects) *connects = s_connects;
+    if (drops)    *drops    = s_drops;
+    if (frames)   *frames   = s_frames;
+    if (up_s)     *up_s     = (s_bms && s_connect_ms) ? (now_ms() - s_connect_ms) / 1000 : 0;
 }
 
 void OBK_BLE_Central_Start(void) {
