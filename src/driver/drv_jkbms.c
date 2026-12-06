@@ -223,6 +223,7 @@ extern void OBK_BLE_Central_Adopt(const unsigned char val6[6]);
 extern void OBK_BLE_Central_Forget(void);
 extern void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames, unsigned *up_s,
                                   unsigned *rxnotify, unsigned *rxbytes, unsigned *last_reason, unsigned *last_uplen);
+extern int  OBK_BLE_Central_Dbg(char *out, int cap);
 
 // The adopted BMS MAC persists in the (unused-on-this-product) MQTT-host config
 // slot as a conventional MSB-first string "AA:BB:CC:DD:EE:FF". easyflash-backed,
@@ -286,6 +287,16 @@ static int JK_HttpBmsForget(http_request_t* request){
     JK_BRIDGE_MAC_SLOT_SET("");
     OBK_BLE_Central_Forget();
     poststr(request, "{\"ok\":true}");
+    return 0;
+}
+
+// GET /nzl/bmsdbg - GATT-setup diagnostics for a no-data link (handles, subscribe
+// and write return codes, rx counters). Dev/bench only.
+static int JK_HttpBmsDbg(http_request_t* request){
+    char j[256];
+    http_setup(request, httpMimeTypeJson);
+    OBK_BLE_Central_Dbg(j, sizeof(j));
+    poststr(request, j);
     return 0;
 }
 #endif // NZL_BLE_BRIDGE
@@ -851,6 +862,7 @@ void JK_UART_Init(void){
     HTTP_RegisterCallback("/nzl/bmsscan",   HTTP_GET, JK_HttpBmsScan,  0); // app: scan for packs
     HTTP_RegisterCallback("/nzl/bmsadopt",  HTTP_GET, JK_HttpBmsAdopt, 0); // app: link to a pack
     HTTP_RegisterCallback("/nzl/bmsforget", HTTP_GET, JK_HttpBmsForget,0); // app: drop the pack
+    HTTP_RegisterCallback("/nzl/bmsdbg",    HTTP_GET, JK_HttpBmsDbg,   0); // dev: GATT diagnostics
 #endif
     HTTP_RegisterCallback("/nzl/id",     HTTP_GET, JK_HttpId,     0); // app: identity/status JSON
     HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)

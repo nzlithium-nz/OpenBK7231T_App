@@ -108,6 +108,10 @@ static volatile unsigned s_rxbytes  = 0;   /* total notify bytes received     */
 static volatile unsigned s_last_reason = 0;/* HCI reason of the last disconnect */
 static volatile unsigned s_last_uplen  = 0;/* seconds the last link stayed up   */
 static uint32_t          s_connect_ms = 0; /* when the current link came up  */
+/* GATT-setup diagnostics (exposed at /nzl/bmsdbg) */
+static volatile unsigned s_writes  = 0;    /* 0x96/0x97 writes issued        */
+static volatile int      s_write_rc = 0x7f;/* last write return code          */
+static volatile int      s_sub_rc   = 0x7f;/* subscribe return code (0x7f=n/a)*/
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -126,7 +130,8 @@ static void jk_write_cmd(uint8_t cmd) {
     if (!s_bms || !s_ffe1_handle) return;
     jk_build_cmd(cmd, c);
     /* JK FFE1 takes Write Command (no response). */
-    bt_gatt_write_without_response(s_bms, s_ffe1_handle, c, sizeof(c), false);
+    s_write_rc = bt_gatt_write_without_response(s_bms, s_ffe1_handle, c, sizeof(c), false);
+    s_writes++;
 }
 
 /* ---- notification reassembly ------------------------------------------- */
@@ -198,8 +203,10 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         return BT_GATT_ITER_STOP;
     }
     if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC) {
-        /* char value handle = decl handle + 1 */
-        s_ffe1_handle = bt_gatt_attr_value_handle(attr);
+        /* read the real value handle from the discovered characteristic (NOT
+           bt_gatt_attr_value_handle, which can return the declaration handle). */
+        struct bt_gatt_chrc *chrc = (struct bt_gatt_chrc *)attr->user_data;
+        s_ffe1_handle = chrc->value_handle;
         /* now find the CCC descriptor just after the value */
         s_disc_uuid.uuid.type = BT_UUID_TYPE_16;
         s_disc_uuid.val = 0x2902;
@@ -218,13 +225,14 @@ static u8_t on_discover(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         s_sub.value_handle = s_ffe1_handle;
         s_sub.ccc_handle = s_ffe1_ccc;
         s_sub.value = BT_GATT_CCC_NOTIFY;
-        if (bt_gatt_subscribe(conn, &s_sub) == 0) {
+        s_sub_rc = bt_gatt_subscribe(conn, &s_sub);
+        if (s_sub_rc == 0) {
             s_state = ST_RUN;
             s_sent_devinfo = 0;
             s_last_poll_ms = 0;
             printf("[NZLC] subscribed (val=%u ccc=%u) -> RUN\r\n", s_ffe1_handle, s_ffe1_ccc);
         } else {
-            printf("[NZLC] subscribe FAILED\r\n");
+            printf("[NZLC] subscribe FAILED rc=%d\r\n", s_sub_rc);
         }
         return BT_GATT_ITER_STOP;
     }
@@ -477,6 +485,15 @@ void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames
     if (rxbytes)  *rxbytes  = s_rxbytes;
     if (last_reason) *last_reason = s_last_reason;
     if (last_uplen)  *last_uplen  = s_last_uplen;
+}
+
+/* GATT-setup diagnostics for /nzl/bmsdbg (pinpoints a no-data link). */
+int OBK_BLE_Central_Dbg(char *out, int cap) {
+    return snprintf(out, cap,
+        "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"writes\":%u,\"writeRc\":%d,"
+        "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
+        (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, s_writes, s_write_rc,
+        s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 
 void OBK_BLE_Central_Start(void) {
