@@ -264,6 +264,14 @@ static void subscribe_fixed(struct bt_conn *conn) {
     s_ffe1_handle = JK_FFE1_VAL_HANDLE;
     s_ffe1_ccc    = JK_FFE1_CCC_HANDLE;
     printf("[NZLC] fixed JK handles val=0x%x ccc=0x%x\r\n", s_ffe1_handle, s_ffe1_ccc);
+    /* Mirror the phone: enable the GATT Service-Changed CCC (handle 0x000d,
+       value 01 00) before the FFE1 CCC. Low odds it gates data, but it is a real
+       difference in the capture and is harmless. Write-without-response so it does
+       not serialize against the subscribe's CCC write-request that follows. */
+    {
+        static uint8_t sc_ccc[2] = { 0x01, 0x00 };
+        bt_gatt_write_without_response(conn, 0x000d, sc_ccc, sizeof(sc_ccc), false);
+    }
     do_subscribe(conn);
 }
 
@@ -400,11 +408,18 @@ static void on_scan(const bt_addr_le_t *addr, s8_t rssi, u8_t adv_type,
     bt_addr_le_copy(&s_target, addr);           /* grab the live address TYPE too */
     s_state = ST_CONNECTING;
     printf("[NZLC] adopted pack found rssi=%d, connecting\r\n", rssi);
+    /* Match the JK phone app's connection params EXACTLY (btsnoop-confirmed):
+       30 ms interval, peripheral latency 0, 5 s supervision, 1M PHY. The old
+       non-zero "slave latency allowance" let the UART-bridge module skip
+       connection events, and a cheap bridge chip won't pump its UART / enter
+       transparent mode while skipping events -> it sat in AT/command mode and
+       never forwarded our 0x96 (we only ever saw its "AT\r\n" banner). The phone
+       uses latency 0, so we do too. */
     s_bms = bt_conn_create_le(&s_target, BT_LE_CONN_PARAM(
-        24,    /* int_min 24*1.25 = 30 ms  */
-        40,    /* int_max 40*1.25 = 50 ms  */
-        2,     /* slave latency allowance  */
-        500)); /* supervision 500*10 = 5 s */
+        24,    /* int_min 24*1.25 = 30 ms (phone settles here) */
+        24,    /* int_max = 30 ms, pinned like the phone        */
+        0,     /* peripheral latency 0 (phone uses 0 - the fix) */
+        500)); /* supervision 500*10 = 5 s                      */
     if (!s_bms) { printf("[NZLC] conn_create FAIL\r\n"); s_state = ST_IDLE; s_backoff_ms = 500; }
 }
 
