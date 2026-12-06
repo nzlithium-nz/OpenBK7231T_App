@@ -116,6 +116,8 @@ static volatile int s_got_frame = 0;      /* got >=1 JK frame on THIS connection
 static volatile unsigned s_nodata_cycles = 0; /* consecutive connects with no frame */
 static uint32_t s_last_poll_ms  = 0;
 static int      s_sent_devinfo  = 0;
+static int      s_sent_cellinfo = 0;
+static uint32_t s_run_ms        = 0;      /* when we entered ST_RUN (ESP32-style timing) */
 static int      s_backoff_ms    = 0;
 
 /* ---- app-triggered BMS discovery scan (over WiFi: /nzl/bmsscan) --------- */
@@ -246,9 +248,11 @@ static void do_subscribe(struct bt_conn *conn) {
     s_sub_rc = bt_gatt_subscribe(conn, &s_sub);
     if (s_sub_rc == 0) {
         s_state = ST_RUN;
-        s_sent_devinfo = 0;
+        s_run_ms = now_ms();              /* RUN entry: times the ESP32-style 0x97/0x96 */
+        s_sent_devinfo  = 0;
+        s_sent_cellinfo = 0;
         s_last_poll_ms = 0;
-        s_last_frame_ms = 0;              /* stale-guard starts clean */
+        s_last_frame_ms = now_ms();       /* start the no-data / nudge timers now */
         printf("[NZLC] subscribed (val=0x%x ccc=0x%x) -> RUN\r\n", s_ffe1_handle, s_ffe1_ccc);
     } else {
         /* don't wedge: drop so the task re-scans and retries from scratch */
@@ -264,14 +268,8 @@ static void subscribe_fixed(struct bt_conn *conn) {
     s_ffe1_handle = JK_FFE1_VAL_HANDLE;
     s_ffe1_ccc    = JK_FFE1_CCC_HANDLE;
     printf("[NZLC] fixed JK handles val=0x%x ccc=0x%x\r\n", s_ffe1_handle, s_ffe1_ccc);
-    /* Mirror the phone: enable the GATT Service-Changed CCC (handle 0x000d,
-       value 01 00) before the FFE1 CCC. Low odds it gates data, but it is a real
-       difference in the capture and is harmless. Write-without-response so it does
-       not serialize against the subscribe's CCC write-request that follows. */
-    {
-        static uint8_t sc_ccc[2] = { 0x01, 0x00 };
-        bt_gatt_write_without_response(conn, 0x000d, sc_ccc, sizeof(sc_ccc), false);
-    }
+    /* (The working ESP32 central does NOT write the Service-Changed CCC and streams
+       fine, so we don't either - just subscribe FFE1 notify, like the ESP32.) */
     do_subscribe(conn);
 }
 
@@ -563,6 +561,8 @@ static void central_task(void *arg) {
     s_state = ST_IDLE;
     (void)start_discovery;   /* kept for packs that need UUID discovery; the JK pack
                                 uses the fixed-handle path, so this stays referenced */
+    (void)on_probe_rsp; (void)s_wp; (void)s_probebuf; (void)s_probe_sent;
+    (void)POLL_PERIOD_MS; (void)STALE_MS;   /* probe/poll path retired (ESP32-style now) */
 
     for (;;) {
         uint32_t t;
@@ -619,35 +619,28 @@ static void central_task(void *arg) {
 
         /* (5) RUN: poll the pack + stale guard */
         if (s_state == ST_RUN) {
-            if (!s_probe_sent) {   /* one-shot: does the module ACK a write to FFE1? */
-                jk_build_cmd(0x97, s_probebuf);
-                memset(&s_wp, 0, sizeof(s_wp));
-                s_wp.handle = s_ffe1_handle; s_wp.offset = 0;
-                s_wp.data = s_probebuf; s_wp.length = 20; s_wp.func = on_probe_rsp;
-                s_probe_rc = bt_gatt_write(s_bms, &s_wp);
-                s_probe_sent = 1;
+            /* Mirror the proven ESP32 (nzl_bmslink) EXACTLY: after subscribe wait
+               ~300ms, send ONE 0x97 (device info), ~800ms later send ONE 0x96 - then
+               the BMS streams cell-info by itself. NO Write-Request probe (the ESP32
+               never issues one; a confirmed write may have poisoned this simple
+               UART-bridge module so it never entered pass-through), and NO 1Hz
+               hammering. Only nudge 0x96 if the stream goes quiet, like the ESP32. */
+            if (!s_sent_devinfo) {
+                if (t - s_run_ms >= 300) { jk_write_cmd(0x97); s_sent_devinfo = 1; s_last_poll_ms = t; }
+            } else if (!s_sent_cellinfo) {
+                if (t - s_last_poll_ms >= 800) { jk_write_cmd(0x96); s_sent_cellinfo = 1; s_last_poll_ms = t; }
+            } else if ((t - s_last_frame_ms > 5000) && (t - s_last_poll_ms > 3000)) {
+                jk_write_cmd(0x96); s_last_poll_ms = t;   /* stream quiet: nudge once */
             }
-            if (!s_sent_devinfo) { jk_write_cmd(0x97); s_sent_devinfo = 1; s_last_poll_ms = t; }
-            else if (t - s_last_poll_ms >= POLL_PERIOD_MS) { jk_write_cmd(0x96); s_last_poll_ms = t; }
-            /* NO-FIRST-FRAME watchdog: if the module never sends a JK frame after we
-               connect+subscribe+poll, it is stuck in AT/idle mode. Correct polling does
-               NOT recover it (proven on the phone capture) - only a FRESH LL connection
-               does. So drop and let the task reconnect; each new link is a fresh chance
-               to catch the module serving data. (This is the case our old guard missed:
-               it keyed off s_last_frame_ms which stays 0 when no frame ever arrives.) */
-            if (!s_got_frame && s_connect_ms && (t - s_connect_ms > NOFRAME_MS)) {
-                s_nodata_cycles++;
-                printf("[NZLC] no first frame %ums (cycle %u) -> reconnect to unstick\r\n",
-                       (unsigned)(t - s_connect_ms), s_nodata_cycles);
+            /* Single ESP32-style rule: no data for NOFRAME_MS -> drop + reconnect.
+               s_last_frame_ms starts at RUN entry, so this covers both "never served"
+               (patient ~30s, then a fresh link) and "served then stopped". */
+            if (t - s_last_frame_ms > NOFRAME_MS) {
+                if (!s_got_frame) s_nodata_cycles++;   /* never served -> let backoff grow */
+                printf("[NZLC] no data %ums (gotframe=%d) -> reconnect\r\n",
+                       (unsigned)(t - s_last_frame_ms), s_got_frame);
                 if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
                 continue;
-            }
-            /* link was serving but BMS stopped answering (e.g. rotating auth) -> drop +
-               reconnect so we never serve stale-forever. */
-            if (s_last_frame_ms && (t - s_last_frame_ms > STALE_MS)) {
-                printf("[NZLC] frames stopped %ums -> reconnect\r\n", (unsigned)(t - s_last_frame_ms));
-                if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-                s_last_frame_ms = 0;
             }
             continue;
         }
