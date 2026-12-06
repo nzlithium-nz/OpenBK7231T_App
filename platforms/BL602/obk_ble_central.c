@@ -68,7 +68,8 @@ typedef enum { ST_IDLE, ST_SCAN, ST_CONNECTING, ST_DISCOVER, ST_SUBSCRIBE,
 static volatile cstate_t s_state = ST_IDLE;
 static struct bt_conn   *s_bms   = NULL;          /* our link to the BMS        */
 static bt_addr_le_t      s_target;                /* adopted pack address       */
-static int               s_have_target = 0;
+static volatile int      s_have_target = 0;       /* set by HTTP-thread adopt   */
+static volatile int      s_adopt_dirty = 0;       /* target changed -> reconnect */
 
 static uint16_t s_ffe1_handle = 0;                /* FFE1 value handle          */
 static uint16_t s_ffe1_ccc    = 0;                /* FFE1 CCC handle            */
@@ -83,6 +84,20 @@ static uint32_t s_last_frame_ms = 0;
 static uint32_t s_last_poll_ms  = 0;
 static int      s_sent_devinfo  = 0;
 static int      s_backoff_ms    = 0;
+
+/* ---- app-triggered BMS discovery scan (over WiFi: /nzl/bmsscan) --------- */
+/* scan modes: CONNECT = find the adopted target and link to it; LIST = collect
+   nearby JK (FFE0) advertisers for the app's pick-a-pack list, no connect. */
+#define SCAN_CONNECT 0
+#define SCAN_LIST    1
+typedef struct { bt_addr_le_t addr; char name[24]; int8_t rssi; } bms_hit_t;
+#define MAX_HITS 8
+static bms_hit_t    s_hits[MAX_HITS];
+static volatile int s_nhits       = 0;
+static volatile int s_scan_mode   = SCAN_CONNECT;
+static volatile int s_scan_req    = 0;   /* app asked for a LIST scan   */
+static volatile int s_scan_active = 0;   /* a LIST scan is in progress  */
+static uint32_t     s_scan_until  = 0;
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -212,62 +227,73 @@ static void start_discovery(struct bt_conn *conn) {
     if (bt_gatt_discover(conn, &s_disc) != 0) { printf("[NZLC] discover start FAIL\r\n"); }
 }
 
-/* ---- scanning ---------------------------------------------------------- */
-/* Accept the adopted target by address; if none adopted, accept the first
-   advertiser whose data carries the FFE0 service UUID (bench adoption).
-   Parsed with the stack's bt_data_parse (no net_buf internals). */
-static bool adv_find_ffe0_cb(struct bt_data *d, void *user_data) {
-    int *found = (int *)user_data;
+/* ---- adv parse: capture FFE0 presence + advertised name --------------- */
+typedef struct { int ffe0; char name[24]; } adv_info_t;
+static bool adv_parse_cb(struct bt_data *d, void *user_data) {
+    adv_info_t *ai = (adv_info_t *)user_data;
     if (d->type == BT_DATA_UUID16_ALL || d->type == BT_DATA_UUID16_SOME) {
         int i;
-        for (i = 0; i + 1 < d->data_len; i += 2) {
-            if (d->data[i] == 0xE0 && d->data[i+1] == 0xFF) { *found = 1; return false; }
-        }
+        for (i = 0; i + 1 < d->data_len; i += 2)
+            if (d->data[i] == 0xE0 && d->data[i+1] == 0xFF) ai->ffe0 = 1;
+    } else if (d->type == BT_DATA_NAME_COMPLETE || d->type == BT_DATA_NAME_SHORTENED) {
+        int n = d->data_len; if (n > (int)sizeof(ai->name) - 1) n = sizeof(ai->name) - 1;
+        if (n > 0) { memcpy(ai->name, d->data, n); ai->name[n] = 0; }
     }
     return true;   /* keep parsing remaining AD structures */
 }
-static int adv_has_ffe0(struct net_buf_simple *ad) {
-    int found = 0;
-    bt_data_parse(ad, adv_find_ffe0_cb, &found);
-    return found;
-}
 
+/* ---- scanning ---------------------------------------------------------- */
+/* CONNECT mode: match the adopted MAC by its 6 address bytes (ignore type) and
+   connect - the REAL address type is taken live from the matched advertiser, so
+   we never have to guess/persist public-vs-random. LIST mode: collect unique JK
+   (FFE0) advertisers with name+rssi for the app's pick-a-pack list, no connect. */
 static void on_scan(const bt_addr_le_t *addr, s8_t rssi, u8_t adv_type,
                     struct net_buf_simple *buf) {
-    int match;
+    adv_info_t ai;
     (void)adv_type;
-    if (s_state != ST_SCAN) return;
+    if (s_state != ST_SCAN && s_scan_mode != SCAN_LIST) return;
 
-    if (s_have_target) {
-        match = (bt_addr_le_cmp(addr, &s_target) == 0);
-    } else {
-        /* bench adoption: strongest nearby JK (FFE0 advertiser) */
-        match = adv_has_ffe0(buf) && rssi > -75;
+    memset(&ai, 0, sizeof(ai));
+    bt_data_parse(buf, adv_parse_cb, &ai);
+    if (!ai.ffe0) return;                       /* only JK BMS (FFE0 advertisers) */
+
+    if (s_scan_mode == SCAN_LIST) {
+        int i;
+        for (i = 0; i < s_nhits; i++)
+            if (memcmp(s_hits[i].addr.a.val, addr->a.val, 6) == 0) return;   /* dup */
+        if (s_nhits < MAX_HITS) {
+            bt_addr_le_copy(&s_hits[s_nhits].addr, addr);
+            strncpy(s_hits[s_nhits].name, ai.name[0] ? ai.name : "JK BMS",
+                    sizeof(s_hits[0].name) - 1);
+            s_hits[s_nhits].name[sizeof(s_hits[0].name) - 1] = 0;
+            s_hits[s_nhits].rssi = rssi;
+            s_nhits++;
+        }
+        return;                                 /* never connect in list mode */
     }
-    if (!match) return;
 
+    /* CONNECT: only the adopted target, matched by address bytes */
+    if (!s_have_target || memcmp(addr->a.val, s_target.a.val, 6) != 0) return;
     bt_le_scan_stop();
-    bt_addr_le_copy(&s_target, addr);
-    s_have_target = 1;
+    bt_addr_le_copy(&s_target, addr);           /* grab the live address TYPE too */
     s_state = ST_CONNECTING;
-    printf("[NZLC] target found rssi=%d, connecting\r\n", rssi);
-
-    s_bms = bt_conn_create_le(addr, BT_LE_CONN_PARAM(
+    printf("[NZLC] adopted pack found rssi=%d, connecting\r\n", rssi);
+    s_bms = bt_conn_create_le(&s_target, BT_LE_CONN_PARAM(
         24,    /* int_min 24*1.25 = 30 ms  */
         40,    /* int_max 40*1.25 = 50 ms  */
         2,     /* slave latency allowance  */
         500)); /* supervision 500*10 = 5 s */
-    if (!s_bms) { printf("[NZLC] conn_create FAIL\r\n"); s_state = ST_SCAN; s_backoff_ms = 500; }
+    if (!s_bms) { printf("[NZLC] conn_create FAIL\r\n"); s_state = ST_IDLE; s_backoff_ms = 500; }
 }
 
-static void start_scan(void) {
+static void start_connect_scan(void) {
+    s_scan_mode = SCAN_CONNECT;
     s_state = ST_SCAN;
-    OBK_BLE_PeripheralAdv(1);   /* while searching, let the app reach config over BLE */
+    OBK_BLE_PeripheralAdv(1);   /* while searching, the app can still reach config over BLE */
     if (bt_le_scan_start(BT_LE_SCAN_ACTIVE, on_scan) != 0) {
-        printf("[NZLC] scan start FAIL\r\n");
-        s_state = ST_IDLE;
+        printf("[NZLC] scan start FAIL\r\n"); s_state = ST_IDLE; s_backoff_ms = 1000;
     } else {
-        printf("[NZLC] scanning for %s\r\n", s_have_target ? "adopted pack" : "any JK (bench)");
+        printf("[NZLC] scanning for adopted pack\r\n");
     }
 }
 
@@ -278,7 +304,7 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     if (err) {
         printf("[NZLC] connect err 0x%02x\r\n", err);
         if (s_bms) { bt_conn_unref(s_bms); s_bms = NULL; }
-        s_state = ST_SCAN; s_backoff_ms = 1000;
+        s_state = ST_IDLE; s_backoff_ms = 1000;
         return;
     }
     printf("[NZLC] CONNECTED to BMS\r\n");
@@ -292,41 +318,123 @@ void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
     if (s_bms) { bt_conn_unref(s_bms); s_bms = NULL; }
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
     JK_SetBridgeLocked(s_target.a.val, 0);
-    s_state = ST_SCAN;
-    s_backoff_ms = 800;                 /* brief backoff, then re-scan */
+    s_state = ST_IDLE;
+    s_backoff_ms = 800;                 /* brief backoff, then the loop re-scans */
+}
+
+/* ---- app API (called from the HTTP thread in drv_jkbms.c) -------------- */
+/* /nzl/bmsscan: (re)request a discovery scan; poll GetScanJson until scanning:0.
+   Won't interrupt a scan already running. */
+void OBK_BLE_Central_RequestScan(void) { if (!s_scan_active) s_scan_req = 1; }
+
+/* Build {"scanning":N,"bms":[{"mac","name","rssi"},...]} (MAC is MSB-first).
+   scanning:1 while a scan is pending or running, so the first poll reads correctly. */
+int OBK_BLE_Central_GetScanJson(char *out, int cap) {
+    int i, used;
+    if (cap < 32) { if (cap > 0) out[0] = 0; return 0; }
+    used = snprintf(out, cap, "{\"scanning\":%d,\"bms\":[", (s_scan_active || s_scan_req) ? 1 : 0);
+    for (i = 0; i < s_nhits; i++) {
+        const unsigned char *v = s_hits[i].addr.a.val;
+        int rem = cap - used - 2;
+        int w;
+        if (rem < 80) break;
+        w = snprintf(out + used, rem,
+                     "%s{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"name\":\"%s\",\"rssi\":%d}",
+                     i ? "," : "", v[5], v[4], v[3], v[2], v[1], v[0],
+                     s_hits[i].name, s_hits[i].rssi);
+        if (w < 0 || w >= rem) break;
+        used += w;
+    }
+    used += snprintf(out + used, cap - used, "]}");
+    return used;
+}
+
+/* /nzl/bmsadopt: val6 is the target MAC in address (LSB-first) byte order. */
+void OBK_BLE_Central_Adopt(const unsigned char val6[6]) {
+    memcpy(s_target.a.val, val6, 6);
+    s_target.type = BT_ADDR_LE_PUBLIC;  /* real type recovered live on scan match */
+    s_have_target = 1;
+    s_adopt_dirty = 1;                  /* task: drop any link + reconnect to this */
+    printf("[NZLC] adopt %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+           val6[5], val6[4], val6[3], val6[2], val6[1], val6[0]);
+}
+
+void OBK_BLE_Central_Forget(void) {
+    s_have_target = 0;
+    s_adopt_dirty = 1;
+    printf("[NZLC] target forgotten\r\n");
 }
 
 /* ---- periodic driver (own task) ---------------------------------------- */
 static void central_task(void *arg) {
     (void)arg;
-    /* adopted target, if any */
+    /* adopted target persisted from a previous session, if any */
     {
         unsigned char a[6];
-        if (JK_GetBridgeTarget(a)) {
-            s_target.type = BT_ADDR_LE_PUBLIC;   /* TODO(bench): some JK use random addr */
-            memcpy(s_target.a.val, a, 6);
-            s_have_target = 1;
-        }
+        if (JK_GetBridgeTarget(a)) { memcpy(s_target.a.val, a, 6); s_have_target = 1; }
     }
-    s_state = ST_SCAN;
-    start_scan();
+    s_state = ST_IDLE;
 
     for (;;) {
+        uint32_t t;
         vTaskDelay(100 / portTICK_PERIOD_MS);
+        t = now_ms();
 
-        if (s_backoff_ms > 0) { s_backoff_ms -= 100; if (s_backoff_ms <= 0 && s_state==ST_SCAN) start_scan(); continue; }
+        /* (1) a discovery (LIST) scan is running: let it collect until the window ends */
+        if (s_scan_active) {
+            if (t >= s_scan_until) {
+                bt_le_scan_stop();
+                s_scan_active = 0; s_scan_mode = SCAN_CONNECT;
+                s_state = ST_IDLE; s_backoff_ms = 300;   /* then resume connecting */
+                printf("[NZLC] discovery scan done, %d found\r\n", s_nhits);
+            }
+            continue;
+        }
 
+        /* (2) app asked for a discovery scan: drop any BMS link first, then scan */
+        if (s_scan_req) {
+            if (s_bms) { bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN); s_backoff_ms = 600; continue; }
+            if (s_state == ST_SCAN) bt_le_scan_stop();
+            s_scan_req = 0; s_nhits = 0; s_scan_mode = SCAN_LIST; s_scan_active = 1;
+            s_scan_until = t + 4000;
+            OBK_BLE_PeripheralAdv(1);
+            if (bt_le_scan_start(BT_LE_SCAN_ACTIVE, on_scan) != 0) { s_scan_active = 0; printf("[NZLC] list scan FAIL\r\n"); }
+            else printf("[NZLC] discovery scan started\r\n");
+            continue;
+        }
+
+        /* (3) target changed (adopt/forget): drop the current link so we re-aim */
+        if (s_adopt_dirty) {
+            s_adopt_dirty = 0;
+            if (s_bms) { bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN); }
+            if (s_state == ST_SCAN) { bt_le_scan_stop(); s_state = ST_IDLE; }
+            s_backoff_ms = 400;
+            continue;
+        }
+
+        /* (4) backoff between attempts */
+        if (s_backoff_ms > 0) { s_backoff_ms -= 100; continue; }
+
+        /* (5) RUN: poll the pack + stale guard */
         if (s_state == ST_RUN) {
-            uint32_t t = now_ms();
             if (!s_sent_devinfo) { jk_write_cmd(0x97); s_sent_devinfo = 1; s_last_poll_ms = t; }
             else if (t - s_last_poll_ms >= POLL_PERIOD_MS) { jk_write_cmd(0x96); s_last_poll_ms = t; }
-            /* stale guard: link alive but BMS stopped answering (e.g. rotating
-               auth) -> drop + reconnect so we never serve stale-forever. */
+            /* link alive but BMS stopped answering (e.g. rotating auth) -> drop +
+               reconnect so we never serve stale-forever. */
             if (s_last_frame_ms && (t - s_last_frame_ms > STALE_MS)) {
                 printf("[NZLC] no frames %ums -> reconnect\r\n", (unsigned)(t - s_last_frame_ms));
                 if (s_bms) bt_conn_disconnect(s_bms, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
                 s_last_frame_ms = 0;
             }
+            continue;
+        }
+
+        /* (6) idle: if a pack is adopted and we have no link, (re)scan to connect;
+           otherwise sit in setup mode advertising for the app over BLE. */
+        if (s_have_target && !s_bms && s_state == ST_IDLE) {
+            start_connect_scan();
+        } else if (!s_have_target && s_state == ST_IDLE) {
+            OBK_BLE_PeripheralAdv(1);   /* no pack yet: stay reachable for setup */
         }
     }
 }

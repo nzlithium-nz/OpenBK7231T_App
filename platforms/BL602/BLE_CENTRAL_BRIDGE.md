@@ -131,18 +131,27 @@ build is the gate before relying on Mode B.
 
 ## App contract deltas (for the app team)
 
-Data path: **no change** to the JK decoder. The app already decodes real JK frames.
-Two small additions:
-1. **Fetch `/nzl/devinfo`** once per session (verbatim 0x97) to choose the decoder
-   variant, then decode `/nzl/frame` as today. (Over direct BLE it already does
-   0x97-then-0x96; this is the WiFi equivalent.)
-2. **Pack adoption flow**: a bridge dongle must be told *which* BMS to connect to.
-   Reuse the A106-style pattern over the A100 BLE config service:
-   * dongle scans for nearby JK BMSs, returns `[{name,mac,rssi}]`,
-   * user picks their pack,
-   * app writes the chosen BMS MAC to a new config characteristic (**A108
-     SetBridgeTarget**, proposed), dongle stores it and connects.
-   Until adoption, the dongle scans/advertises for setup only.
+The whole adoption flow is **over WiFi** (HTTP), not BLE. BLE is used only for the
+one-time WiFi provisioning (existing A100/A103); after that the app talks to the
+dongle over WiFi for everything, leaving the dongle's BLE free for the pack link.
+
+Flow:
+1. App → dongle over BLE: set WiFi (existing A100/A103). One time.
+2. Dongle joins WiFi; app switches to WiFi (`/nzl/*`).
+3. App → `GET /nzl/bmsscan` → returns `{"scanning":N,"bms":[{"mac","name","rssi"}]}`.
+   Poll until `scanning:0`; the `bms` array is the pick-list. (Dongle scans BLE as
+   an observer — not a connection — so this coexists with WiFi.)
+4. App → `GET /nzl/bmsadopt?mac=AA:BB:CC:DD:EE:FF` → `{"ok":true}`. Dongle persists
+   the MAC and opens its BLE-central link to that pack.
+5. App reads data over WiFi: `GET /nzl/devinfo` once (verbatim 0x97 → pick the JK
+   decoder variant 24S/32S), then `GET /nzl/frame` (verbatim 0x96) as it already
+   decodes today. `GET /nzl/id` now also reports `bridge/pack/linked`.
+6. `GET /nzl/bmsforget` drops the pack; a 6 s **ES0 button hold** clears WiFi **and**
+   the adopted pack (but NOT the per-device code) → dongle back to clean setup.
+
+Data decode path: **no change** to the JK decoder — the app already decodes real JK
+frames; it just fetches them over WiFi instead of BLE. MACs are MSB-first strings.
+No new BLE characteristics needed.
 
 ---
 

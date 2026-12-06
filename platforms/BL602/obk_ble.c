@@ -156,21 +156,23 @@ static const struct bt_data nzl_ad[] = {
     BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xE0, 0xFF),   /* FFE0, little-endian */
 };
 
+static int s_adv_on = 0;   /* tracks our advertising state (idempotent control) */
 static void nzl_adv_start(void)
 {
     int err = bt_le_adv_start(BT_LE_ADV_CONN_NAME, nzl_ad, ARRAY_SIZE(nzl_ad), NULL, 0);
+    s_adv_on = 1;
     printf("[NZLBLE] advertising as '%s' svc FFE0 (start err %d)\r\n", s_name, err);
 }
 
 #if defined(NZL_BLE_BRIDGE)
-/* Called by the central module to pause app-facing advertising while a central
-   link to the BMS is up (single-BLE-link Mode A), and resume it while searching.
-   Never touches an active app (peripheral) connection. */
+/* Called (possibly often) by the central module to pause app-facing advertising
+   while a central link to the BMS is up (single-BLE-link Mode A), and resume it
+   while searching. Idempotent; never touches an active app (peripheral) connection. */
 void OBK_BLE_PeripheralAdv(int on)
 {
-    if (!s_ble_ready || s_conn) return;   /* app connected as peripheral: leave as-is */
-    if (on) nzl_adv_start();
-    else    bt_le_adv_stop();
+    if (!s_ble_ready) return;
+    if (on) { if (!s_conn && !s_adv_on) nzl_adv_start(); }
+    else    { if (s_adv_on) { bt_le_adv_stop(); s_adv_on = 0; } }
 }
 #endif
 
@@ -196,6 +198,7 @@ static void nzl_connected(struct bt_conn *conn, u8_t err)
 #endif
     if (err) { printf("[NZLBLE] connect failed (0x%02x)\r\n", err); return; }
     s_conn = conn;
+    s_adv_on = 0;                  /* connectable adv stops on connect */
     s_cfg_authed = false;          /* re-auth required per connection */
     s_stat_notify = false;
     s_stat_last[0] = 0;

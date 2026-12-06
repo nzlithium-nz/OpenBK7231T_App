@@ -216,15 +216,75 @@ void JK_OnBleFrame(const unsigned char* f, int n){
     }
 }
 
-// The central module asks which pack to connect to. Persisted adoption (A108)
-// is TODO; returning 0 makes the central bench-adopt the strongest nearby JK.
-int JK_GetBridgeTarget(unsigned char a[6]){ (void)a; return 0; }
+// Central module API (platforms/BL602/obk_ble_central.c).
+extern void OBK_BLE_Central_RequestScan(void);
+extern int  OBK_BLE_Central_GetScanJson(char *out, int cap);
+extern void OBK_BLE_Central_Adopt(const unsigned char val6[6]);
+extern void OBK_BLE_Central_Forget(void);
+
+// The adopted BMS MAC persists in the (unused-on-this-product) MQTT-host config
+// slot as a conventional MSB-first string "AA:BB:CC:DD:EE:FF". easyflash-backed,
+// so it survives power cycles; wiped by the ES0 factory reset (not the dev code).
+#define JK_BRIDGE_MAC_SLOT_GET  CFG_GetMQTTHost
+#define JK_BRIDGE_MAC_SLOT_SET  CFG_SetMQTTHost
+
+// Parse "AA:BB:CC:DD:EE:FF" (MSB-first) -> address byte order val[0]=LSB. 1 = ok.
+static int JK_MacStrToVal(const char *s, unsigned char val[6]){
+    unsigned int b[6]; int i;
+    if (!s || !s[0]) return 0;
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &b[0],&b[1],&b[2],&b[3],&b[4],&b[5]) != 6) return 0;
+    for (i=0;i<6;i++){ if (b[i] > 0xFF) return 0; val[i] = (unsigned char)b[5-i]; }  // reverse
+    return 1;
+}
+
+// The central asks which pack to connect to: the persisted adopted MAC (val order).
+int JK_GetBridgeTarget(unsigned char a[6]){
+    return JK_MacStrToVal(JK_BRIDGE_MAC_SLOT_GET(), a);
+}
 
 // The central reports lock/unlock of the BMS link (drives /nzl/id + liveness).
 void JK_SetBridgeLocked(const unsigned char a[6], int locked){
     memcpy(g_bridgeMac, a, 6); g_bridgeLocked = locked;
     if (!locked) g_valid = false;        // link down -> never serve stale data
     snprintf(g_lastErr, sizeof(g_lastErr), locked ? "BLE linked" : "BLE searching");
+}
+
+// GET /nzl/bmsscan - trigger/poll a BLE discovery scan for nearby JK packs.
+// Returns {"scanning":N,"bms":[{"mac","name","rssi"},...]}; the app polls this
+// until scanning:0. The first call kicks the scan off; later calls return results.
+static int JK_HttpBmsScan(http_request_t* request){
+    static char j[1200];
+    int n;
+    http_setup(request, httpMimeTypeJson);
+    OBK_BLE_Central_RequestScan();
+    n = OBK_BLE_Central_GetScanJson(j, sizeof(j));
+    if (n > 0) poststr(request, j);
+    else       poststr(request, "{\"scanning\":1,\"bms\":[]}");
+    return 0;
+}
+
+// GET /nzl/bmsadopt?mac=AA:BB:CC:DD:EE:FF - link this dongle to that pack
+// (persists the MAC + starts the BLE-central connection).
+static int JK_HttpBmsAdopt(http_request_t* request){
+    char mac[24]; unsigned char val[6];
+    http_setup(request, httpMimeTypeJson);
+    if (!http_getArg(request->url, "mac", mac, sizeof(mac)) || !JK_MacStrToVal(mac, val)){
+        poststr(request, "{\"ok\":false,\"err\":\"bad mac\"}");
+        return 0;
+    }
+    JK_BRIDGE_MAC_SLOT_SET(mac);        // persist (MSB-first string, easyflash)
+    OBK_BLE_Central_Adopt(val);         // (re)connect to it
+    poststr(request, "{\"ok\":true}");
+    return 0;
+}
+
+// GET /nzl/bmsforget - drop the adopted pack; dongle returns to setup/idle.
+static int JK_HttpBmsForget(http_request_t* request){
+    http_setup(request, httpMimeTypeJson);
+    JK_BRIDGE_MAC_SLOT_SET("");
+    OBK_BLE_Central_Forget();
+    poststr(request, "{\"ok\":true}");
+    return 0;
 }
 #endif // NZL_BLE_BRIDGE
 
@@ -745,8 +805,14 @@ static int JK_HttpId(http_request_t* request){
                CFG_GetShortDeviceName(), mac);
     hprintf255(request, "\"mode\":\"%s\",\"sta_ip\":\"%s\",\"ap_ip\":\"192.168.4.1\",",
                ap ? "ap" : "sta", ap ? "" : HAL_GetMyIPString());
-    hprintf255(request, "\"rssi\":%i,\"bms\":%s,\"mac\":\"%s\"}",
+    hprintf255(request, "\"rssi\":%i,\"bms\":%s,\"mac\":\"%s\"",
                HAL_GetWifiStrength(), g_valid ? "true" : "false", mac);
+#if defined(NZL_BLE_BRIDGE)
+    // bridge mode: report the adopted pack MAC and whether the BLE link is up
+    hprintf255(request, ",\"bridge\":true,\"pack\":\"%s\",\"linked\":%s",
+               JK_BRIDGE_MAC_SLOT_GET(), g_bridgeLocked ? "true" : "false");
+#endif
+    poststr(request, "}");
     return 0;
 }
 
@@ -773,7 +839,10 @@ void JK_UART_Init(void){
     HTTP_RegisterCallback("/nzl/data",   HTTP_GET, JK_HttpData,   0); // app: battery data
     HTTP_RegisterCallback("/nzl/frame",  HTTP_GET, JK_HttpFrame,  0); // app: live JK frame (hex)
 #if defined(NZL_BLE_BRIDGE)
-    HTTP_RegisterCallback("/nzl/devinfo", HTTP_GET, JK_HttpDevInfo, 0); // app: real 0x97 (bridge)
+    HTTP_RegisterCallback("/nzl/devinfo",   HTTP_GET, JK_HttpDevInfo,  0); // app: real 0x97 (bridge)
+    HTTP_RegisterCallback("/nzl/bmsscan",   HTTP_GET, JK_HttpBmsScan,  0); // app: scan for packs
+    HTTP_RegisterCallback("/nzl/bmsadopt",  HTTP_GET, JK_HttpBmsAdopt, 0); // app: link to a pack
+    HTTP_RegisterCallback("/nzl/bmsforget", HTTP_GET, JK_HttpBmsForget,0); // app: drop the pack
 #endif
     HTTP_RegisterCallback("/nzl/id",     HTTP_GET, JK_HttpId,     0); // app: identity/status JSON
     HTTP_RegisterCallback("/wifi/save",  HTTP_GET, JK_HttpWifiSave, 0); // must register before /wifi (prefix match)
@@ -834,6 +903,9 @@ void JK_RunQuickTick(void){
             ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: ES0 held 6s - clearing WiFi, rebooting to provisioning");
             CFG_SetWiFiSSID("");
             CFG_SetWiFiPass("");
+#if defined(NZL_BLE_BRIDGE)
+            JK_BRIDGE_MAC_SLOT_SET("");   // also drop the adopted pack (NOT the dev code)
+#endif
             RESET_ScheduleModuleReset(2);
         }
     } else {
