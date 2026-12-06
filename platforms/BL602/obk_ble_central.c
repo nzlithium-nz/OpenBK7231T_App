@@ -120,6 +120,8 @@ static uint32_t          s_connect_ms = 0; /* when the current link came up  */
 static volatile unsigned s_writes  = 0;    /* 0x96/0x97 writes issued        */
 static volatile int      s_write_rc = 0x7f;/* last write return code          */
 static volatile int      s_sub_rc   = 0x7f;/* subscribe return code (0x7f=n/a)*/
+static volatile unsigned s_mtu_val = 0;    /* negotiated ATT MTU after exchange */
+static volatile int      s_mtu_err = -2;   /* -2=not started,-1=start failed,>=0=exchange cb err */
 
 static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -376,8 +378,9 @@ int OBK_BLE_Central_OwnsConn(struct bt_conn *c) { return (s_bms && c == s_bms); 
 static struct bt_gatt_exchange_params s_mtu;
 static void on_mtu(struct bt_conn *conn, u8_t err, struct bt_gatt_exchange_params *params) {
     (void)params;
-    printf("[NZLC] MTU exchange %s mtu=%u\r\n", err ? "FAIL" : "ok",
-           (unsigned)bt_gatt_get_mtu(conn));
+    s_mtu_err = (int)err;
+    s_mtu_val = (unsigned)bt_gatt_get_mtu(conn);
+    printf("[NZLC] MTU exchange %s mtu=%u\r\n", err ? "FAIL" : "ok", s_mtu_val);
     start_discovery(conn);              /* proceed regardless of exchange result */
 }
 
@@ -396,7 +399,9 @@ void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err) {
     /* raise the ATT MTU before touching GATT, then discover in on_mtu() */
     memset(&s_mtu, 0, sizeof(s_mtu));
     s_mtu.func = on_mtu;
+    s_mtu_err = -2; s_mtu_val = (unsigned)bt_gatt_get_mtu(c);   /* pre-exchange MTU */
     if (bt_gatt_exchange_mtu(c, &s_mtu) != 0) {
+        s_mtu_err = -1;
         printf("[NZLC] MTU exchange start FAIL -> discover anyway\r\n");
         start_discovery(c);
     }
@@ -552,8 +557,10 @@ void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames
 int OBK_BLE_Central_Dbg(char *out, int cap) {
     return snprintf(out, cap,
         "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"writes\":%u,\"writeRc\":%d,"
+        "\"mtu\":%u,\"mtuErr\":%d,"
         "\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
         (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, s_writes, s_write_rc,
+        s_mtu_val, s_mtu_err,
         s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
 }
 
