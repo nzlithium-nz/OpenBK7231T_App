@@ -293,7 +293,7 @@ static int JK_HttpBmsForget(http_request_t* request){
 // GET /nzl/bmsdbg - GATT-setup diagnostics for a no-data link (handles, subscribe
 // and write return codes, rx counters). Dev/bench only.
 static int JK_HttpBmsDbg(http_request_t* request){
-    char j[256];
+    char j[512];
     http_setup(request, httpMimeTypeJson);
     OBK_BLE_Central_Dbg(j, sizeof(j));
     poststr(request, j);

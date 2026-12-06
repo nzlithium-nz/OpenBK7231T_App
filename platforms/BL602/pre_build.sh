@@ -267,5 +267,22 @@ if [ "$NZL_BLE_BRIDGE" = "1" ]; then
 	else
 		echo "PREBUILD BL602: note project.mk already carries -DNZL_BLE_BRIDGE (or not found)"
 	fi
+
+	# (c) RX-path diagnostics: patch the SDK host stack (conn.c/att.c) to count
+	#     where inbound ATT notifications are dropped, surfaced at /nzl/bmsdbg.
+	#     Localizes the multi-fragment-notification drop (sniffer proved the pack
+	#     streams full data; frames=0 means our host loses it on receive).
+	RXDBG_DIFF="platforms/BL602/nzl_rxdbg.diff"
+	CONNC="sdk/OpenBL602/components/network/ble/blestack/src/host/conn.c"
+	if [ -f "$RXDBG_DIFF" ]; then
+		if grep -q 'g_nzl_acl_calls' "$CONNC" 2>/dev/null; then
+			echo "PREBUILD BL602: rxdbg instrumentation already present"
+		else
+			echo "PREBUILD BL602: applying rxdbg instrumentation patch"
+			patch -p1 -d sdk/OpenBL602 < "$RXDBG_DIFF" || { echo "PREBUILD BL602: ERROR rxdbg patch failed"; exit 1; }
+		fi
+	else
+		echo "PREBUILD BL602: WARN rxdbg diff not found: $RXDBG_DIFF"
+	fi
 fi
 # --------------------------------------------------------------------------

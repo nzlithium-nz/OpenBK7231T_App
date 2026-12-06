@@ -1,0 +1,132 @@
+diff --git a/components/network/ble/blestack/src/host/att.c b/components/network/ble/blestack/src/host/att.c
+index 973aa8e5..088ffa05 100644
+--- a/components/network/ble/blestack/src/host/att.c
++++ b/components/network/ble/blestack/src/host/att.c
+@@ -1785,12 +1785,21 @@ static u8_t att_handle_exec_write_rsp(struct bt_att *att, struct net_buf *buf)
+ 	return att_handle_rsp(att, buf->data, buf->len, 0);
+ }
+ 
++/* NZL: count notifications that reach the ATT layer (exposed via /nzl/bmsdbg).
++ * If this climbs but the app's rxnotify does not, the drop is in GATT
++ * subscription matching; if it never climbs, the drop is below ATT. */
++volatile unsigned g_nzl_att_notify = 0;
++volatile unsigned short g_nzl_att_handle = 0, g_nzl_att_len = 0;
++
+ static u8_t att_notify(struct bt_att *att, struct net_buf *buf)
+ {
+ 	struct bt_conn *conn = att->chan.chan.conn;
+ 	u16_t handle;
+-    
++
+ 	handle = net_buf_pull_le16(buf);
++	g_nzl_att_notify++;
++	g_nzl_att_handle = handle;
++	g_nzl_att_len = buf->len;
+ 	BT_DBG("handle 0x%04x", handle);
+ 
+ 	bt_gatt_notification(conn, handle, buf->data, buf->len);
+diff --git a/components/network/ble/blestack/src/host/conn.c b/components/network/ble/blestack/src/host/conn.c
+index 076c3747..86813e6f 100644
+--- a/components/network/ble/blestack/src/host/conn.c
++++ b/components/network/ble/blestack/src/host/conn.c
+@@ -1231,6 +1231,14 @@ void bt_conn_reset_rx_state(struct bt_conn *conn)
+ 	conn->rx_len = 0U;
+ }
+ 
++/* NZL RX-path diagnostics (exposed via /nzl/bmsdbg) to localize dropped
++ * multi-fragment ATT notifications. */
++volatile unsigned g_nzl_acl_calls=0, g_nzl_acl_start=0, g_nzl_acl_start_done=0,
++	g_nzl_acl_cont=0, g_nzl_acl_asm=0, g_nzl_acl_l2=0,
++	g_nzl_e_first=0, g_nzl_e_cont=0, g_nzl_e_ovf=0, g_nzl_e_nsp=0,
++	g_nzl_e_flags=0, g_nzl_e_lenmis=0;
++volatile unsigned short g_nzl_last_start_len=0, g_nzl_last_hdrlen=0;
++
+ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ {
+ 	struct bt_l2cap_hdr *hdr;
+@@ -1240,6 +1248,7 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 	 * new data for this connection.
+ 	 */
+ 	tx_notify(conn);
++	g_nzl_acl_calls++;
+ 
+ 	BT_DBG("handle %u len %u flags %02x", conn->handle, buf->len, flags);
+ 
+@@ -1248,15 +1257,22 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 	case BT_ACL_START:
+ 		hdr = (void *)buf->data;
+ 		len = sys_le16_to_cpu(hdr->len);
++		g_nzl_acl_start++;
++		g_nzl_last_start_len = buf->len;
++		g_nzl_last_hdrlen = len;
+ 
+ 		BT_DBG("First, len %u final %u", buf->len, len);
+ 
+ 		if (conn->rx_len) {
+ 			BT_ERR("Unexpected first L2CAP frame");
++			g_nzl_e_first++;
+ 			bt_conn_reset_rx_state(conn);
+ 		}
+ 
+ 		conn->rx_len = (sizeof(*hdr) + len) - buf->len;
++		if (!conn->rx_len) {
++			g_nzl_acl_start_done++;
++		}
+ 		BT_DBG("rx_len %u", conn->rx_len);
+ 		if (conn->rx_len) {
+ 			conn->rx = buf;
+@@ -1265,8 +1281,10 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 
+ 		break;
+ 	case BT_ACL_CONT:
++		g_nzl_acl_cont++;
+ 		if (!conn->rx_len) {
+ 			BT_ERR("Unexpected L2CAP continuation");
++			g_nzl_e_cont++;
+ 			bt_conn_reset_rx_state(conn);
+ 			net_buf_unref(buf);
+ 			return;
+@@ -1274,6 +1292,7 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 
+ 		if (buf->len > conn->rx_len) {
+ 			BT_ERR("L2CAP data overflow");
++			g_nzl_e_ovf++;
+ 			bt_conn_reset_rx_state(conn);
+ 			net_buf_unref(buf);
+ 			return;
+@@ -1283,6 +1302,7 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 
+ 		if (buf->len > net_buf_tailroom(conn->rx)) {
+ 			BT_ERR("Not enough buffer space for L2CAP data");
++			g_nzl_e_nsp++;
+ 			bt_conn_reset_rx_state(conn);
+ 			net_buf_unref(buf);
+ 			return;
+@@ -1299,10 +1319,12 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 		buf = conn->rx;
+ 		conn->rx = NULL;
+ 		conn->rx_len = 0U;
++		g_nzl_acl_asm++;
+ 
+ 		break;
+ 	default:
+ 		BT_ERR("Unexpected ACL flags (0x%02x)", flags);
++		g_nzl_e_flags++;
+ 		bt_conn_reset_rx_state(conn);
+ 		net_buf_unref(buf);
+ 		return;
+@@ -1313,12 +1335,14 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags)
+ 
+ 	if (sizeof(*hdr) + len != buf->len) {
+ 		BT_ERR("ACL len mismatch (%u != %u)", len, buf->len);
++		g_nzl_e_lenmis++;
+ 		net_buf_unref(buf);
+ 		return;
+ 	}
+ 
+ 	BT_DBG("Successfully parsed %u byte L2CAP packet", buf->len);
+ 
++	g_nzl_acl_l2++;
+ 	bt_l2cap_recv(conn, buf);
+ }
+ 

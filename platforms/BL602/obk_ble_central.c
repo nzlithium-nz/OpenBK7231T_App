@@ -671,18 +671,37 @@ void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned *frames
 
 /* GATT-setup diagnostics for /nzl/bmsdbg (pinpoints a no-data link). */
 int OBK_BLE_Central_Dbg(char *out, int cap) {
+    /* RX-path diagnostics defined in the blestack (conn.c / att.c) */
+    extern volatile unsigned g_nzl_acl_calls, g_nzl_acl_start, g_nzl_acl_start_done,
+        g_nzl_acl_cont, g_nzl_acl_asm, g_nzl_acl_l2,
+        g_nzl_e_first, g_nzl_e_cont, g_nzl_e_ovf, g_nzl_e_nsp, g_nzl_e_flags, g_nzl_e_lenmis;
+    extern volatile unsigned short g_nzl_last_start_len, g_nzl_last_hdrlen;
+    extern volatile unsigned g_nzl_att_notify;
+    extern volatile unsigned short g_nzl_att_handle, g_nzl_att_len;
     char hex[48]; int i, p = 0;
     int ccw = s_bms ? (int)atomic_test_bit(s_sub.flags, BT_GATT_SUBSCRIBE_FLAG_WRITE_PENDING) : -1;
     for (i = 0; i < s_rx0len && p + 3 < (int)sizeof(hex); i++)
         p += snprintf(hex + p, sizeof(hex) - p, "%02x", s_rx0[i]);
     hex[p] = 0;
-    return snprintf(out, cap,
+    p = snprintf(out, cap,
         "{\"state\":%d,\"ffe1\":%u,\"ccc\":%u,\"subRc\":%d,\"ccW\":%d,\"writes\":%u,\"writeRc\":%d,"
         "\"mtu\":%u,\"mtuErr\":%d,\"rxbuf\":%d,\"probeRc\":%d,\"probeErr\":%d,\"probeCnt\":%u,\"rx0\":\"%s\","
-        "\"nodata\":%u,\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s}",
+        "\"nodata\":%u,\"rxnotify\":%u,\"rxbytes\":%u,\"frames\":%u,\"connects\":%u,\"drops\":%u,\"linked\":%s",
         (int)s_state, s_ffe1_handle, s_ffe1_ccc, s_sub_rc, ccw, s_writes, s_write_rc,
         s_mtu_val, s_mtu_err, NZL_RXBUFLEN, s_probe_rc, s_probe_err, s_probe_cnt, hex,
         s_nodata_cycles, s_rxnotify, s_rxbytes, s_frames, s_connects, s_drops, s_bms ? "true" : "false");
+    if (p < 0) p = 0;
+    if (p < cap)
+        p += snprintf(out + p, cap - p,
+            ",\"aclC\":%u,\"aclS\":%u,\"aclSd\":%u,\"aclK\":%u,\"asm\":%u,\"l2\":%u,"
+            "\"eF\":%u,\"eK\":%u,\"eOvf\":%u,\"eNsp\":%u,\"eFlg\":%u,\"eLen\":%u,"
+            "\"sLen\":%u,\"hLen\":%u,\"attN\":%u,\"attH\":%u,\"attL\":%u}",
+            g_nzl_acl_calls, g_nzl_acl_start, g_nzl_acl_start_done, g_nzl_acl_cont,
+            g_nzl_acl_asm, g_nzl_acl_l2, g_nzl_e_first, g_nzl_e_cont, g_nzl_e_ovf,
+            g_nzl_e_nsp, g_nzl_e_flags, g_nzl_e_lenmis,
+            (unsigned)g_nzl_last_start_len, (unsigned)g_nzl_last_hdrlen,
+            g_nzl_att_notify, (unsigned)g_nzl_att_handle, (unsigned)g_nzl_att_len);
+    return p;
 }
 
 void OBK_BLE_Central_Start(void) {
