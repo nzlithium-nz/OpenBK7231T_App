@@ -163,35 +163,60 @@ static uint32_t rdU32le(const byte* p){ return (uint32_t)p[0] | ((uint32_t)p[1]<
 // layout, dataOffset 0); g_jkDataOffset shifts the post-cell block for 32S.
 // NON-authoritative (liveness/monitor only): the app decodes /nzl/frame itself.
 static void JK_DecodeBleCell(const unsigned char* f, int n){
-    int o = g_jkDataOffset, c, good = 0; uint16_t lo = 0xFFFF, hi = 0;
+    int c, good = 0; uint16_t lo = 0xFFFF, hi = 0; uint32_t cellsum = 0;
     g_cellMinIdx = g_cellMaxIdx = -1;
     for (c = 0; c < MAX_CELLS; c++){
         uint16_t mv;
         if (6 + c*2 + 2 > n){ g_cellMv[c] = 0; continue; }
         mv = rdU16le(f + 6 + c*2);
         if (mv < 1000 || mv > 4600){ g_cellMv[c] = 0; continue; }
-        g_cellMv[c] = mv; good++;
+        g_cellMv[c] = mv; good++; cellsum += mv;
         if (mv < lo){ lo = mv; g_cellMinIdx = c; }
         if (mv > hi){ hi = mv; g_cellMaxIdx = c; }
     }
     g_cells  = good;
     g_deltaV = good ? (hi - lo) / 1000.0f : 0.0f;
     g_avgV   = good ? ((lo + hi) / 2) / 1000.0f : 0.0f;
-    if (150 + o + 4 > n) return;        // frame too short for the scalar block
-    g_packV    = rdU32le(f + 118 + o) / 1000.0f;
-    g_packA    = (int32_t)rdU32le(f + 126 + o) / 1000.0f;
-    g_powerW   = g_packV * g_packA;
-    g_tB1      = (int16_t)rdU16le(f + 130 + o) / 10.0f;
-    g_tB2      = (int16_t)rdU16le(f + 132 + o) / 10.0f;
-    g_tMos     = (int16_t)rdU16le(f + 134 + o) / 10.0f;
-    g_soc      = f[141 + o]; if (g_soc > 100) g_soc = 100;
-    g_soh      = 100;                    // not in cell-info frame
-    g_remainAh = rdU32le(f + 142 + o) / 1000.0f;
-    g_designAh = rdU32le(f + 146 + o) / 1000.0f;
-    g_cycles   = rdU32le(f + 150 + o);
-    g_chgMos   = (166 + o < n) ? (f[166 + o] != 0) : 0;
-    g_dsgMos   = (167 + o < n) ? (f[167 + o] != 0) : 0;
-    g_valid    = (good > 0);
+    g_valid  = (good > 0);
+    if (good > 0) strcpy(g_lastErr, "ok");   // bridge path: data is flowing -> online
+
+    /* Self-calibrating scalar-block offset. The post-cell block (pack V/A, temps,
+       SOC, capacity, cycles) sits at a frame offset that differs between JK02
+       variants (24S vs 32S vs others), so a hardcoded guess decoded garbage on
+       real packs (the old g_jkDataOffset default of 0 read packV from zero-pad).
+       Instead we anchor on an invariant: total pack voltage (u32 LE, mV) equals
+       the sum of the series cells (equal at rest). Find the u32 matching that sum
+       and derive the shift 'o' relative to the 24S base layout (packV@118). This
+       self-pins per pack with no model table. Verified on a real JK_B2A8S30P /
+       392 Ah pack: packV found @150 => o=32, which then correctly lands temps
+       @162/164 (20.1C), remainAh @174 (388.2), designAh @178 (392.0 == nameplate). */
+    if (good > 0 && cellsum >= 2000){
+        int probe, best = -1; uint32_t bestd = 500;   /* within 0.5 V of the cell sum */
+        for (probe = 70; probe + 4 <= n; probe++){
+            uint32_t v = rdU32le(f + probe);
+            uint32_t d = (v > cellsum) ? (v - cellsum) : (cellsum - v);
+            if (d < bestd){ bestd = d; best = probe; }
+        }
+        if (best >= 0){
+            int o = best - 118;             /* shift vs the 24S base offsets */
+            g_jkDataOffset = o;             /* surfaced for diagnostics */
+            if (118 + o >= 0 && 150 + o + 4 <= n){
+                g_packV    = rdU32le(f + 118 + o) / 1000.0f;
+                g_packA    = (int32_t)rdU32le(f + 126 + o) / 1000.0f;
+                g_powerW   = g_packV * g_packA;
+                g_tB1      = (int16_t)rdU16le(f + 130 + o) / 10.0f;
+                g_tB2      = (int16_t)rdU16le(f + 132 + o) / 10.0f;
+                g_tMos     = (int16_t)rdU16le(f + 134 + o) / 10.0f;
+                g_soc      = f[141 + o]; if (g_soc > 100) g_soc = 100;
+                g_soh      = 100;            // not in cell-info frame
+                g_remainAh = rdU32le(f + 142 + o) / 1000.0f;
+                g_designAh = rdU32le(f + 146 + o) / 1000.0f;
+                g_cycles   = rdU32le(f + 150 + o);
+                g_chgMos   = (166 + o < n) ? (f[166 + o] != 0) : 0;
+                g_dsgMos   = (167 + o < n) ? (f[167 + o] != 0) : 0;
+            }
+        }
+    }
     CHANNEL_Set(1, g_soc, 0);
     CHANNEL_Set(2, (int)(g_packV * 100.0f + 0.5f), 0);
     CHANNEL_Set(3, (int)(g_packA * 100.0f), 0);
