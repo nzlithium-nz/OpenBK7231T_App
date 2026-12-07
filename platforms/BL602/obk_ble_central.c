@@ -416,18 +416,23 @@ static void on_scan(const bt_addr_le_t *addr, s8_t rssi, u8_t adv_type,
     bt_addr_le_copy(&s_target, addr);           /* grab the live address TYPE too */
     s_state = ST_CONNECTING;
     printf("[NZLC] adopted pack found rssi=%d, connecting\r\n", rssi);
-    /* Match the JK phone app's connection params EXACTLY (btsnoop-confirmed):
-       30 ms interval, peripheral latency 0, 5 s supervision, 1M PHY. The old
-       non-zero "slave latency allowance" let the UART-bridge module skip
-       connection events, and a cheap bridge chip won't pump its UART / enter
-       transparent mode while skipping events -> it sat in AT/command mode and
-       never forwarded our 0x96 (we only ever saw its "AT\r\n" banner). The phone
-       uses latency 0, so we do too. */
+    /* Match the JK phone app's connection params (btsnoop-confirmed): 30 ms
+       interval, peripheral latency 0, 1M PHY. The old non-zero "slave latency
+       allowance" let the UART-bridge module skip connection events, and a cheap
+       bridge chip won't pump its UART / enter transparent mode while skipping
+       events -> it sat in AT/command mode and never forwarded our 0x96 (we only
+       ever saw its "AT\r\n" banner). The phone uses latency 0, so we do too.
+       SUPERVISION is the one param we DON'T copy from the phone: the phone's 5 s
+       works on a clean phone radio, but this dongle shares ONE BL602 radio
+       between BLE and WiFi, so a ~5 s burst of missed connection events (WiFi
+       airtime, RF noise, pack MCU busy) trips the supervision timer and drops
+       the link (HCI reason 0x08). 20 s rides out those transient stalls; the
+       30 s no-frame watchdog (NOFRAME_MS) still bounds a genuinely dead peer. */
     s_bms = bt_conn_create_le(&s_target, BT_LE_CONN_PARAM(
-        24,    /* int_min 24*1.25 = 30 ms (phone settles here) */
-        24,    /* int_max = 30 ms, pinned like the phone        */
-        0,     /* peripheral latency 0 (phone uses 0 - the fix) */
-        500)); /* supervision 500*10 = 5 s                      */
+        24,     /* int_min 24*1.25 = 30 ms (phone settles here)   */
+        24,     /* int_max = 30 ms, pinned like the phone          */
+        0,      /* peripheral latency 0 (phone uses 0 - the fix)   */
+        2000)); /* supervision 2000*10 = 20 s (was 5 s: too tight) */
     if (!s_bms) { printf("[NZLC] conn_create FAIL\r\n"); s_state = ST_IDLE; s_backoff_ms = 500; }
 }
 
