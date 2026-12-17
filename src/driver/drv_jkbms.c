@@ -151,6 +151,12 @@ static void jk_decode(const byte* p){
 // ===================================================================
 static unsigned char g_bleCell[300]; static int g_bleCellLen = 0;   // raw 0x96
 static unsigned char g_bleDev[300];  static int g_bleDevLen  = 0;   // raw 0x97
+// seqlock: the raw frames are written by the decode task and read by HTTP client
+// threads (/nzl/frame, /nzl/devinfo). odd = write in progress. Readers snapshot
+// under it so a frame can never be served half-overwritten. JK_CBAR() is a compiler
+// barrier so the buffer copy can't be reordered across the sequence bump.
+static volatile unsigned g_bleSeq = 0;
+#define JK_CBAR() __asm__ __volatile__("" ::: "memory")
 static int  g_jkDataOffset = 0;      // 0 for <=24S, 16 for 32S (from devinfo; bench-pin)
 static unsigned char g_bridgeMac[6]; static int g_bridgeLocked = 0;
 
@@ -229,14 +235,18 @@ void JK_OnBleFrame(const unsigned char* f, int n){
     if (n < 5) return;
     if (f[4] == 0x03){                   // device info (0x97 response)
         int c = n < 300 ? n : 300;
+        g_bleSeq++; JK_CBAR();           // begin write (odd)
         memcpy(g_bleDev, f, c); g_bleDevLen = c;
+        JK_CBAR(); g_bleSeq++;           // end write (even)
         // TODO(bench): derive 24S vs 32S from the model string / cell count and
         // set g_jkDataOffset (0 or 16). Default 0 until pinned on a real pack.
         return;
     }
     if (f[4] == 0x02){                   // cell info (0x96 response)
         int c = n < 300 ? n : 300;
+        g_bleSeq++; JK_CBAR();           // begin write (odd)
         memcpy(g_bleCell, f, c); g_bleCellLen = c;
+        JK_CBAR(); g_bleSeq++;           // end write (even)
         JK_DecodeBleCell(f, c);
     }
 }
@@ -250,11 +260,16 @@ extern void OBK_BLE_Central_Stats(unsigned *connects, unsigned *drops, unsigned 
                                   unsigned *rxnotify, unsigned *rxbytes, unsigned *last_reason, unsigned *last_uplen);
 extern int  OBK_BLE_Central_Dbg(char *out, int cap);
 
-// The adopted BMS MAC persists in the (unused-on-this-product) MQTT-host config
+// The adopted BMS MAC persists in the (unused-on-this-product) MQTT-USERNAME config
 // slot as a conventional MSB-first string "AA:BB:CC:DD:EE:FF". easyflash-backed,
 // so it survives power cycles; wiped by the ES0 factory reset (not the dev code).
-#define JK_BRIDGE_MAC_SLOT_GET  CFG_GetMQTTHost
-#define JK_BRIDGE_MAC_SLOT_SET  CFG_SetMQTTHost
+// CRITICAL: it must NOT live in the MQTT-HOST slot. A non-empty MQTT host makes the
+// OpenBeken MQTT client try to connect to that "hostname" (here a MAC string) every
+// second - endless DNS/TCP churn that crashes the BL602 WiFi stack under load, which
+// is exactly what happened when a pack was adopted. username/pass are inert unless a
+// (never-set) host triggers a connect, so they are safe to use as plain storage.
+#define JK_BRIDGE_MAC_SLOT_GET  CFG_GetMQTTUserName
+#define JK_BRIDGE_MAC_SLOT_SET  CFG_SetMQTTUserName
 
 // Parse "AA:BB:CC:DD:EE:FF" (MSB-first) -> address byte order val[0]=LSB. 1 = ok.
 static int JK_MacStrToVal(const char *s, unsigned char val[6]){
@@ -311,6 +326,11 @@ static int JK_HttpBmsForget(http_request_t* request){
     http_setup(request, httpMimeTypeJson);
     JK_BRIDGE_MAC_SLOT_SET("");
     OBK_BLE_Central_Forget();
+    // drop the last pack's cached frames so /nzl/frame + /nzl/data can't serve stale
+    // data from a pack we just forgot (seqlock-guarded against a concurrent reader).
+    g_bleSeq++;
+    g_bleCellLen = 0; g_bleDevLen = 0; g_valid = false;
+    g_bleSeq++;
     poststr(request, "{\"ok\":true}");
     return 0;
 }
@@ -755,16 +775,26 @@ void JK_BleSetNameJson(const char* json){
 int JK_BleBuildStatus(char* out, int cap, int authed){
     char mac[32];
     int ap, conn, r;
+    char bridge[96];
     HAL_GetMACStr(mac);
     ap   = Main_IsOpenAccessPointMode();
     conn = Main_HasWiFiConnected();
     char apssid[24];
     jk_ap_ssid(apssid, sizeof(apssid));
+    // bridge fields FIRST (right after mac/name) so if this JSON is ever clipped at
+    // the BLE MTU the app still sees them and shows the adopt UI instead of
+    // mis-classifying the dongle as "Hardwired".
+#if defined(NZL_BLE_BRIDGE)
+    snprintf(bridge, sizeof(bridge), "\"bridge\":true,\"pack\":\"%s\",\"linked\":%s,",
+             JK_BRIDGE_MAC_SLOT_GET(), g_bridgeLocked ? "true" : "false");
+#else
+    bridge[0] = 0;
+#endif
     r = snprintf(out, cap,
-        "{\"mac\":\"%s\",\"name\":\"%s\",\"fw\":\"1.0\",\"mode\":\"%s\","
+        "{\"mac\":\"%s\",\"name\":\"%s\",%s\"fw\":\"1.0\",\"mode\":\"%s\","
         "\"sta_ip\":\"%s\",\"ap_ssid\":\"%s\",\"ap_ip\":\"192.168.4.1\","
         "\"rssi\":%i,\"bms\":%s,\"authed\":%s}",
-        mac, CFG_GetShortDeviceName(),
+        mac, CFG_GetShortDeviceName(), bridge,
         ap ? "ap" : (conn ? "sta" : "none"),
         (conn && !ap) ? HAL_GetMyIPString() : "",
         apssid,
@@ -806,12 +836,36 @@ static void JK_PostHex(http_request_t* request, const unsigned char* src, int le
     }
 }
 
+#if defined(NZL_BLE_BRIDGE)
+// Snapshot the latest raw frame under the seqlock so a half-written buffer is never
+// served. which: 0x02 = cell (g_bleCell), 0x03 = devinfo (g_bleDev). Returns the
+// snapshot length (0 if none, or if a writer kept winning the race for 8 tries).
+static int JK_SnapFrame(unsigned char which, unsigned char *dst){
+    int tries;
+    for (tries = 0; tries < 8; tries++){
+        unsigned s1 = g_bleSeq;
+        int len;
+        if (s1 & 1u) continue;                              // write in progress
+        JK_CBAR();
+        if (which == 0x02){ len = g_bleCellLen; if (len > 0) memcpy(dst, g_bleCell, len); }
+        else              { len = g_bleDevLen;  if (len > 0) memcpy(dst, g_bleDev,  len); }
+        JK_CBAR();
+        if (g_bleSeq == s1) return len;                     // stable read
+    }
+    return 0;
+}
+#endif
+
 static int JK_HttpFrame(http_request_t* request){
     http_setup(request, httpMimeTypeText);
 #if defined(NZL_BLE_BRIDGE)
     // Bridge mode: serve the REAL BMS 0x96 frame verbatim so the app's own JK
     // decoder (via /nzl/devinfo for the variant) is authoritative. Empty until live.
-    if (g_valid && g_bleCellLen > 0){ JK_PostHex(request, g_bleCell, g_bleCellLen); }
+    if (g_valid){
+        unsigned char snap[300];
+        int len = JK_SnapFrame(0x02, snap);
+        if (len > 0) JK_PostHex(request, snap, len);
+    }
     return 0;
 #else
     {
@@ -828,8 +882,11 @@ static int JK_HttpFrame(http_request_t* request){
 // reads this once to pick the JK decoder variant (24S/32S), exactly as it does
 // over direct BLE (0x97 then 0x96). Empty body until a devinfo frame has arrived.
 static int JK_HttpDevInfo(http_request_t* request){
+    unsigned char snap[300];
+    int len;
     http_setup(request, httpMimeTypeText);
-    if (g_bleDevLen > 0){ JK_PostHex(request, g_bleDev, g_bleDevLen); }
+    len = JK_SnapFrame(0x03, snap);
+    if (len > 0){ JK_PostHex(request, snap, len); }
     return 0;
 }
 #endif
@@ -871,6 +928,21 @@ void JK_UART_Init(void){
     UART_InitUARTEx(JK_UART_PORT, g_baud, 0, false);
     UART_InitReceiveRingBufferEx(JK_UART_PORT, JK_RXBUF);
     HAL_PIN_Setup_Input_Pullup(JK_ES0_PIN);   // ES0 reset button (active low)
+#if defined(NZL_BLE_BRIDGE)
+    // SAFETY MIGRATION: this product never uses MQTT. An earlier firmware stored the
+    // adopted pack MAC in the MQTT-HOST slot, which makes the MQTT client hammer a
+    // MAC-shaped "host" and crash WiFi under load. Move any legacy MAC out of the host
+    // slot into the username slot, then force the host EMPTY so MQTT can never start.
+    {
+        const char *legacy = CFG_GetMQTTHost();
+        if (legacy && legacy[0]) {
+            const char *uname = CFG_GetMQTTUserName();
+            if (!uname || !uname[0]) CFG_SetMQTTUserName(legacy);  // preserve the adopted pack
+            CFG_SetMQTTHost("");                                   // kill the bogus MQTT target
+            ADDLOG_INFO(LOG_FEATURE_GENERAL, "JKBMS: migrated adopted MAC off MQTT-host slot");
+        }
+    }
+#endif
     CMD_RegisterCommand("JKaddr", CMD_JKaddr, NULL);
     CMD_RegisterCommand("JKbaud", CMD_JKbaud, NULL);
     CMD_RegisterCommand("JKsend", CMD_JKsend, NULL);

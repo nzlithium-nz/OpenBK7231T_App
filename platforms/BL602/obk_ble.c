@@ -44,6 +44,7 @@ extern void OBK_BLE_Central_Start(void);
 extern int  OBK_BLE_Central_OwnsConn(struct bt_conn *c);
 extern void OBK_BLE_Central_Connected(struct bt_conn *c, u8_t err);
 extern void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason);
+extern int  OBK_BLE_Central_IsLinked(void);   /* pack (central) link up? */
 #endif
 
 #ifndef ARRAY_SIZE
@@ -174,6 +175,10 @@ void OBK_BLE_PeripheralAdv(int on)
     if (on) { if (!s_conn && !s_adv_on) nzl_adv_start(); }
     else    { if (s_adv_on) { bt_le_adv_stop(); s_adv_on = 0; } }
 }
+
+/* Does a phone/app currently hold the config (peripheral) link? The central uses
+   this to not fight for the single conn slot while the phone is connected. */
+int OBK_BLE_PeripheralConnected(void) { return s_conn != NULL; }
 #endif
 
 /* Live-update the advertised BLE name (drv_jkbms enforces the NzLfp prefix before
@@ -219,6 +224,12 @@ static void nzl_disconnected(struct bt_conn *conn, u8_t reason)
     s_scan_req = false;
     s_scan_notify = false;
     strcpy(s_scan_json, "[]");
+#if defined(NZL_BLE_BRIDGE)
+    /* If we are bridging a pack (single conn slot), do NOT re-advertise the config
+       service here - that would invite the phone back onto the one slot and drop the
+       pack link. central_task resumes advertising (OBK_BLE_PeripheralAdv) when idle. */
+    if (OBK_BLE_Central_IsLinked()) return;
+#endif
     nzl_adv_start();
 }
 

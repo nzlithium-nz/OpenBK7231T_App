@@ -51,6 +51,10 @@ extern void JK_SetBridgeLocked(const unsigned char a[6], int locked);
 /* Peripheral side (obk_ble.c): pause/resume app-facing advertising so central
    and peripheral never run concurrently in Mode A. */
 extern void OBK_BLE_PeripheralAdv(int on);
+/* Is a phone/app currently holding the config (peripheral) BLE link? With
+   CONFIG_BT_CONN=1 there is ONE connection slot shared by both roles, so we must
+   not try to bring up the pack (central) link while the phone owns it. */
+extern int  OBK_BLE_PeripheralConnected(void);
 
 /* Internal stack API (defined in hci_core.c, not in a public header): force the LL
    Data Length Extension. Without DLE the BL602 controller delivers only tiny
@@ -111,6 +115,15 @@ static struct bt_uuid_16 s_disc_uuid;             /* mutable uuid for discovery 
 
 static uint8_t  s_rx[RX_CAP];
 static int      s_rxlen = 0;
+
+/* Decode hand-off: a reassembled frame is copied here on the BT RX thread and
+   decoded in central_task. We must NOT call JK_OnBleFrame() (-> CHANNEL_Set, which
+   can block on the MQTT/TCP locks) from the BT RX callback: its stack is tiny and
+   holding BT locks while touching the TCP stack deadlocks/overflows and kills WiFi.
+   Latest-wins single slot (the BMS streams ~4 Hz, central_task drains every 100 ms). */
+static uint8_t      s_pend[JK_FRAME_LEN];
+static volatile int s_pend_len   = 0;
+static volatile int s_pend_ready = 0;
 static uint32_t s_last_frame_ms = 0;
 static volatile int s_got_frame = 0;      /* got >=1 JK frame on THIS connection */
 static volatile unsigned s_nodata_cycles = 0; /* consecutive connects with no frame */
@@ -214,7 +227,14 @@ static void rx_feed(const uint8_t *d, int n) {
             if (second >= 0) second -= first;
         }
         if (second < 0) return;                      /* need the next SOF to bound it */
-        JK_OnBleFrame(s_rx, second);                 /* [0, second) = one whole frame */
+        /* hand the whole frame [0, second) to central_task to decode - do NOT call
+           JK_OnBleFrame() here on the BT RX thread (see s_pend note above). */
+        {
+            int L = second; if (L > (int)sizeof(s_pend)) L = (int)sizeof(s_pend);
+            taskENTER_CRITICAL();
+            memcpy(s_pend, s_rx, L); s_pend_len = L; s_pend_ready = 1;
+            taskEXIT_CRITICAL();
+        }
         s_frames++;
         s_got_frame = 1;
         s_nodata_cycles = 0;                          /* served data -> reset backoff */
@@ -449,6 +469,9 @@ static void start_connect_scan(void) {
 
 /* ---- connection callbacks (routed here by obk_ble.c) ------------------- */
 int OBK_BLE_Central_OwnsConn(struct bt_conn *c) { return (s_bms && c == s_bms); }
+/* True while we hold (or are setting up) the pack link. obk_ble.c uses this to avoid
+   re-advertising the config service while we are bridging (single conn slot). */
+int OBK_BLE_Central_IsLinked(void) { return s_bms != NULL; }
 
 /* ATT MTU exchange: the JK streams ~300-byte cell-info frames and only answers in
    full once the MTU is raised (the phone negotiates 517). At the default MTU 23 the
@@ -509,6 +532,7 @@ void OBK_BLE_Central_Disconnected(struct bt_conn *c, u8_t reason) {
     s_connect_ms = 0;
     if (s_bms) { bt_conn_unref(s_bms); s_bms = NULL; }
     s_ffe1_handle = 0; s_ffe1_ccc = 0; rx_reset();
+    s_pend_ready = 0;                   /* drop any undecoded frame from the dead link */
     JK_SetBridgeLocked(s_target.a.val, 0);
     s_state = ST_IDLE;
     /* Reconnect cadence scales with consecutive no-data cycles: a few FAST retries
@@ -583,6 +607,17 @@ static void central_task(void *arg) {
         uint32_t t;
         vTaskDelay(100 / portTICK_PERIOD_MS);
         t = now_ms();
+
+        /* (0) decode any frame the BT RX thread handed over. Done HERE, not in
+           on_notify(): JK_OnBleFrame -> CHANNEL_Set can block on MQTT/TCP locks,
+           which must never happen on the BT RX callback's tiny stack. */
+        if (s_pend_ready){
+            static uint8_t decbuf[JK_FRAME_LEN]; int L;
+            taskENTER_CRITICAL();
+            L = s_pend_len; if (L > 0) memcpy(decbuf, s_pend, L); s_pend_ready = 0;
+            taskEXIT_CRITICAL();
+            if (L > 0) JK_OnBleFrame(decbuf, L);
+        }
 
         /* (1) a discovery (LIST) scan is running: let it collect until the window ends */
         if (s_scan_active) {
@@ -662,8 +697,8 @@ static void central_task(void *arg) {
 
         /* (6) idle: if a pack is adopted and we have no link, (re)scan to connect;
            otherwise sit in setup mode advertising for the app over BLE. */
-        if (s_have_target && !s_bms && s_state == ST_IDLE) {
-            start_connect_scan();
+        if (s_have_target && !s_bms && s_state == ST_IDLE && !OBK_BLE_PeripheralConnected()) {
+            start_connect_scan();       /* defer while a phone holds the 1 conn slot */
         } else if (!s_have_target && s_state == ST_IDLE) {
             OBK_BLE_PeripheralAdv(1);   /* no pack yet: stay reachable for setup */
         }
@@ -721,7 +756,9 @@ int OBK_BLE_Central_Dbg(char *out, int cap) {
 
 void OBK_BLE_Central_Start(void) {
     printf("[NZLC] BLE central bridge starting\r\n");
-    xTaskCreate(central_task, "nzlc", 2048, NULL, 9, NULL);
+    /* 4096 (was 2048): central_task now runs the JK frame decode + CHANNEL_Set
+       fan-out that used to run on the BT RX thread, so it needs more headroom. */
+    xTaskCreate(central_task, "nzlc", 4096, NULL, 9, NULL);
 }
 
 #endif /* NZL_BLE_BRIDGE */
